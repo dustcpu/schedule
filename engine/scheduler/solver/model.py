@@ -18,6 +18,7 @@
   S5 自习后置      自习尽量排在下午
 """
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple, Any
 
@@ -497,6 +498,46 @@ def build_model(p: Problem) -> ModelBundle:
         for d in other_days:
             model.Add(sum(x[(cid, s, d, per)] for per in periods) <= cap)
 
+    # ---------- H35 教师上午课要多于下午课（2026-10-11，Irene 反馈）----------
+    # 诉求：老师们想早点下班。一周里每位**有课**的教师，上午（1~morning_periods）
+    # 的课时数必须严格多于下午的课时数。
+    #   · 只对有候选课（能进入 y/z）的教师生效；体育/艺术/班会/研究性学习/校本课
+    #     等在 NO_TEACHER_SUBJECTS 里，本来就不参与教师决策，不受影响。
+    #   · 用 teach（本周是否上课）做门控：一位课都没分到的教师不受本条约束，
+    #     否则会把「0 节也要上午多」当硬要求、直接判无解。
+    if cand_of:
+        mp_ = cfg.schedule.morning_periods
+        for t, pairs in cand_pairs_of_t.items():
+            teach = model.NewBoolVar(f"teach_{t}")
+            model.AddMaxEquality(teach, [y[(cid, s, t)] for (cid, s) in pairs])
+            am = [z[(cid, s, t, d, per)] for (cid, s) in pairs
+                  for d in days for per in periods if per <= mp_]
+            pm = [z[(cid, s, t, d, per)] for (cid, s) in pairs
+                  for d in days for per in periods if per > mp_]
+            # teach=1 → 上午 - 下午 >= 1；teach=0 → 0 >= 0 恒成立
+            model.Add(sum(am) - sum(pm) >= teach)
+    else:
+        warnings.append(
+            "「教师上午课要多于下午课」未生效：本次排课没有启用教师分配决策")
+
+    # ---------- H36 同一天同一科至多 cap 节（消除"大天窗"，2026-10-11）----------
+    # Irene 反馈：一天里同一科排两节、中间却隔好几节（如第 2、7 节）不能出现。
+    # 非连堂科目（物化生政史地、术科等）本来就是 4~5 节/周，一天一节正好铺开；
+    # 语数英交给 H5 / H5c（连堂日照旧 2 节、其余天 1 节），这里不重复管。
+    # cap 按周课时推算，保证永远数得过来：cap = ceil(周课时 / 5)。
+    # 周课时 <= 5 时 cap = 1（彻底没有天窗）；>5 才会放宽并告警（绝不静默）。
+    for (cid, s), blen in block_len_of.items():
+        if s == SELF_STUDY or blen > 1:
+            continue
+        cap = max(1, math.ceil(req[(cid, s)] / NUM_DAYS))
+        if cap > 1:
+            warnings.append(
+                f"班级 {cid} 的「{s}」周课时 {req[(cid, s)]} 节，"
+                f"超过一周 {NUM_DAYS} 天、无法做到每天至多 1 节（已放宽为每天至多 {cap} 节）"
+            )
+        for d in days:
+            model.Add(sum(x[(cid, s, d, per)] for per in periods) <= cap)
+
     # ---------- 结构化额外约束（约束转换器 → schema v1，见 docs/约束能力清单.md） ----------
     # 逐条落成 CP-SAT 约束并回显「已生效」——绝不静默（评估文档 §7 配套要求）。
     # 可行性预检（全员禁连堂、锁定超上限等）在阶段2 validate.py 已秒级拒绝。
@@ -579,6 +620,8 @@ def build_model(p: Problem) -> ModelBundle:
         "arts_afternoon": SoftGroup("arts_afternoon"),
         "no_stack": SoftGroup("no_stack"),
         "teacher_week_balance": SoftGroup("teacher_week_balance"),
+        # 2026-10-11 新增：教师尽量带相邻班（Irene 反馈）
+        "teacher_adjacent": SoftGroup("teacher_adjacent"),
     }
     w = cfg.soft
     core_subjects = set(consec.subjects)
@@ -695,6 +738,43 @@ def build_model(p: Problem) -> ModelBundle:
         model.Add(span >= wmax - wmin)
         soft_terms["teacher_week_balance"].exprs.append(span)
 
+    # ---------- 新增：教师尽量带相邻班（软约束，2026-10-11 Irene 反馈）----------
+    # 背景：一位老师通常带 2 个班。带相邻两个班时，"同一教师同一天同一节最多带
+    # 1 个班"（H3）天然把两个班的连堂挤到不同时段，课表上就不会再出现
+    # 「三个连着的班连堂撞在同一时间」；而且老师换教室也更近。
+    #
+    # 建模：对每位老师，取其**所带班级班号**的上界 hi / 下界 lo，
+    # 惩罚 hi - lo - (所带班数 - 1)，即"比最紧凑的排法多跨出去多少"：
+    #   带 C12、C13  → 跨 1，减 1 → 罚 0
+    #   带 C01、C13  → 跨 12，减 1 → 罚 11
+    # 只带 1 个班（或 0 个）的老师不建变量（谈不上相邻）。
+    # y 不存在时（回退到预分配）整块跳过。
+    if cand_of:
+        rank_of: Dict[str, int] = {}
+        for i, ci in enumerate(p.classes):
+            m = re.search(r"(\d+)\s*$", str(ci.id))
+            rank_of[ci.id] = int(m.group(1)) if m else i
+        n_rank = max(1, (max(rank_of.values()) + 1) if rank_of else 1)
+
+        by_t_class: Dict[str, Dict[str, List[Tuple[str, str]]]] = {}
+        for t, pairs in cand_pairs_of_t.items():
+            for (cid, s) in pairs:
+                by_t_class.setdefault(t, {}).setdefault(cid, []).append((cid, s))
+
+        for t, per_class in by_t_class.items():
+            if len(per_class) < 2:
+                continue
+            hi = model.NewIntVar(0, n_rank, f"chigh_{t}")
+            lo = model.NewIntVar(0, n_rank, f"clow_{t}")
+            for cid, pairs_c in per_class.items():
+                v = model.NewBoolVar(f"ct_{t}_{cid}")
+                model.AddMaxEquality(v, [y[(c, s, t)] for (c, s) in pairs_c])
+                r = rank_of.get(cid, 0)
+                model.Add(hi >= r * v)
+                model.Add(lo <= r + n_rank * (1 - v))
+            soft_terms["teacher_adjacent"].exprs.append(
+                hi - lo - (len(per_class) - 1))
+
     # 热启动：把贪心得到的预期分配作为 hint，保证加 y 后的解不比改造前差。
     # hint 是模型属性，对后续各权重档位的 Solve 都生效。
     for (cid, s), cands in cand_of.items():
@@ -731,5 +811,6 @@ def build_model(p: Problem) -> ModelBundle:
         "arts_afternoon": w.arts_afternoon,
         "no_stack": w.no_stack,
         "teacher_week_balance": w.teacher_week_balance,
+        "teacher_adjacent": w.teacher_adjacent,
     })
     return bundle

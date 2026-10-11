@@ -207,6 +207,11 @@ class SoftWeights:
     arts_afternoon: int = 1       # 文档 S16 术科排下午：惩罚排在上午的术科
     no_stack: int = 1             # 文档 S12 同科不堆叠：同班同科同天 >2 节计罚
     teacher_week_balance: int = 1  # 新增 S18 教师周课时极差均衡（量纲是节数，勿给大值）
+    # 教师带相邻班（2026-10-11，Irene 反馈）：一位老师所带的几个班，班号越接近越好。
+    # 量纲是"多跨出去几个班号"（相邻两班 = 0）。**不要给太小**：实测权重 2 只能做到
+    # 一半的老师带相邻班、12 能到 ~80%，而评分并没有因此下降（教师↔班级的选择
+    # 与课表质量基本解耦）。用户口径："大部分连着就行，不必清零"。
+    teacher_adjacent: int = 10
 
     @staticmethod
     def from_dict(d: Dict[str, Any], base: "SoftWeights") -> "SoftWeights":
@@ -260,33 +265,33 @@ PLAN_PROFILES: List[Tuple[str, Dict[str, int]]] = [
         "spread_core": 3, "pe_not_first_last": 2, "teacher_balance": 2,
         "core_morning_first": 1, "selfstudy_afternoon": 1,
         "core_morning": 1, "arts_afternoon": 1, "no_stack": 1,
-        "teacher_week_balance": 1}),
+        "teacher_week_balance": 1, "teacher_adjacent": 12}),
     ("主科优先方案", {
         "spread_core": 5, "pe_not_first_last": 1, "teacher_balance": 1,
         "core_morning_first": 12, "selfstudy_afternoon": 1,
         "core_morning": 12, "arts_afternoon": 0, "no_stack": 1,
-        "teacher_week_balance": 1}),
+        "teacher_week_balance": 1, "teacher_adjacent": 5}),
     ("自习后置方案", {
         "spread_core": 2, "pe_not_first_last": 1, "teacher_balance": 1,
         "core_morning_first": 2, "selfstudy_afternoon": 12,
         "core_morning": 0, "arts_afternoon": 1, "no_stack": 0,
-        "teacher_week_balance": 1}),
+        "teacher_week_balance": 1, "teacher_adjacent": 8}),
     ("教师均衡方案", {
         "spread_core": 2, "pe_not_first_last": 1, "teacher_balance": 15,
         "core_morning_first": 0, "selfstudy_afternoon": 0,
         "core_morning": 0, "arts_afternoon": 0, "no_stack": 0,
         # 量纲是"节数"（约 5 倍于其他项），主导档给 6 即等效 30
-        "teacher_week_balance": 6}),
+        "teacher_week_balance": 6, "teacher_adjacent": 15}),
     ("分散方案", {
         "spread_core": 15, "pe_not_first_last": 8, "teacher_balance": 1,
         "core_morning_first": 0, "selfstudy_afternoon": 0,
         "core_morning": 0, "arts_afternoon": 0, "no_stack": 8,
-        "teacher_week_balance": 1}),
+        "teacher_week_balance": 1, "teacher_adjacent": 8}),
     ("体育错峰方案", {
         "spread_core": 2, "pe_not_first_last": 15, "teacher_balance": 3,
         "core_morning_first": 2, "selfstudy_afternoon": 0,
         "core_morning": 0, "arts_afternoon": 12, "no_stack": 0,
-        "teacher_week_balance": 1}),
+        "teacher_week_balance": 1, "teacher_adjacent": 8}),
 ]
 
 

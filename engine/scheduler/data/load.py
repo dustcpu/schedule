@@ -1003,15 +1003,30 @@ def apply_homeroom_own_class(courses, classes, teachers, cfg, warnings):
             warnings.append(f"「班主任必须教自己带的班」对以下班级无法生效（{why}）：{show}")
 
 
-def _pick_candidates(subj, teachers_by_subject, teacher_load, k: int) -> List[str]:
+def _pick_candidates(subj, teachers_by_subject, teacher_load, k: int,
+                     prefer: Optional[str] = None,
+                     load_cap: Optional[int] = None,
+                     add_weekly: int = 0) -> List[str]:
     """按 (当前负载, 教师ID) 升序取前 k 位同学科教师。
 
     教师ID 作为并列时的兜底排序键，保证候选顺序可复现。
+
+    prefer / load_cap / add_weekly（2026-10-11 新增，Irene 反馈"老师优先连着教两个班"）：
+    若 prefer（**相邻班**已经在教这门课的那位老师）**加上这门课之后**仍不超过
+    load_cap，就把他排到第一位并保证进入候选。这让贪心热启动天然产出
+    "一位老师带相邻的几个班"，求解器从一个好起点出发 —— 只靠软权重
+    （teacher_adjacent）是不够的：实测 60 秒预算下相邻率会在 45%~91% 之间乱跳。
+    ⚠️ 只影响**候选顺序与 hint**，不限制求解器选谁（AddExactlyOne 覆盖全部候选）。
     """
     cands = list(teachers_by_subject.get(subj, []))
     if not cands:
         return []
     cands.sort(key=lambda t: (teacher_load.get(t, 0), t))
+    if (prefer and prefer in cands
+            and (load_cap is None
+                 or teacher_load.get(prefer, 0) + add_weekly <= load_cap)):
+        cands.remove(prefer)
+        cands.insert(0, prefer)
     return cands[:k]
 
 
@@ -1098,9 +1113,27 @@ def _generate_courses_new(classes, teachers, standards, assignments, warnings,
             teacher_load[tid] += weekly_of.get((cid, subj), 0)
 
     # ---- Pass C：逐条生成候选教师（不再"定死"一人）----
+    # 教师带相邻班（2026-10-11）：给贪心 hint 加"相邻班优先续带"的偏好。
+    #   fair[s] = ceil(该学科总周课时 / 该学科教师数) —— 一位老师"应分到"的周课时。
+    #   只要上一位（**相邻班**）的负载还没超过 fair，就优先让他继续带，
+    #   于是同一位老师天然拿到**连续的几个班**（语数英 2 个、小科 4 个左右）。
+    _subj_weekly: Dict[str, int] = {}
+    for _ci, _std, _wk in demands:
+        if _std.subject not in NO_TEACHER_SUBJECTS:
+            _subj_weekly[_std.subject] = _subj_weekly.get(_std.subject, 0) + _wk
+    fair_cap: Dict[str, int] = {}
+    for _s, _tot in _subj_weekly.items():
+        _n = max(1, len(teachers_by_subject.get(_s, ())))
+        fair_cap[_s] = max(1, -(-_tot // _n))          # ceil
+
+    def _rank(cid: str) -> int:
+        m = re.search(r"(\d+)\s*$", str(cid))
+        return int(m.group(1)) if m else 0
+
     courses: List[CourseReq] = []
     hint_assign: Dict[Tuple[str, str], str] = {}
     auto_assigned = 0
+    last_of_subj: Dict[str, Tuple[int, str]] = {}       # 学科 -> (上一个班的序号, 教师)
     for ci, std, weekly in demands:
         subj = std.subject
         if subj in NO_TEACHER_SUBJECTS:
@@ -1111,14 +1144,18 @@ def _generate_courses_new(classes, teachers, standards, assignments, warnings,
                 cands, locked = [tid], True
                 teacher_load[tid] = teacher_load.get(tid, 0) + weekly
             else:                                     # 自动：产出 K 位有序候选
+                prev = last_of_subj.get(subj)
+                prefer = (prev[1] if prev and _rank(ci.id) - prev[0] == 1 else None)
                 cands = _pick_candidates(subj, teachers_by_subject,
-                                         teacher_load, candidate_k)
+                                         teacher_load, candidate_k,
+                                         prefer=prefer,
+                                         load_cap=fair_cap.get(subj),
+                                         add_weekly=weekly)
                 locked = False
                 if cands:
-                    # 只对【首选】记账 —— 保证 hint 与改造前的贪心结果逐条一致，
-                    # 这条一致性是后面所有阶段的回归基线。
                     teacher_load[cands[0]] = teacher_load.get(cands[0], 0) + weekly
                     auto_assigned += 1
+                last_of_subj[subj] = (_rank(ci.id), cands[0] if cands else "")
         if cands:
             hint_assign[(ci.id, subj)] = cands[0]
         courses.append(CourseReq(
