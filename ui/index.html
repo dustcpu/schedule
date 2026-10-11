@@ -69,8 +69,8 @@
              <b>不会生效</b> —— 程序只认「教师指定」和下面这种 JSON 两种写法。
              不方便手写 JSON 时，用下面「不会写？用 AI 帮你转」那段：软件会生成一份
              <b>姓名已经换成编号</b>的一段话，复制给任意 AI，把返回的 JSON 粘回来即可。</p>
-          <p>下面这种 JSON 可以直接整段粘进上面的输入框（<b>连开头结尾的
-             <code>```json</code> / <code>```</code> 一起粘</b>），能精确表达 5 类要求：
+          <p>下面这种 JSON 可以直接整段粘进上面的输入框（<b>只粘 <code>{ … }</code> 那一段，
+             或连开头结尾的 <code>```json</code> / <code>```</code> 一起粘，都可以</b>），能精确表达 5 类要求：
              老师某天或某节没空、老师不想某天上连堂、某班某天或某节不排课（该格排自习）、
              老师最多带几个班。</p>
           <pre class="spec-code">```json
@@ -122,8 +122,8 @@
             <li>点「生成提示词」——软件会把你写的要求里<b>教师姓名 / 班级名自动换成编号</b>
                 （不泄露姓名），并附上你表里的教师、班级清单；</li>
             <li>在下面的框里<b>全选复制</b>，发给任意 AI（优先使用 DeepSeek；若不想联网或担心数据泄露，请手动关闭 DeepSeek 内的「智能搜索」和「数据用于优化体验」按钮）；</li>
-            <li>把 AI 返回的 JSON <b>整段粘回上面的输入框</b>（连 <code>```json</code> 那几行一起），
-                再点「开始排课」。</li>
+            <li>把 AI 返回的内容<b>整段粘回上面的输入框</b>（有没有 <code>```json</code>
+                那几行都行，软件两种都认），再点「开始排课」。</li>
           </ol>
           <div class="ai-actions">
             <button id="btn-gen-prompt" class="primary-btn">生成提示词（给 AI 看）</button>
@@ -580,6 +580,26 @@
       if (!(r.plans && r.plans.length) && !r.output_xlsx && !r.output_pdf) {
         area.classList.add('hidden');
         return;
+      }
+
+      // 特殊要求「未生效」红色横幅（2026-10-11）
+      // 引擎会逐条报出"AI 转不了 / 写法不合法 / 自然语言没生效"的要求，并附一行汇总。
+      // 这里把汇总提成最显眼的一条红条：教务扫一眼就知道"这轮要求没全生效"，
+      // 不必从一长串警告里自己翻 —— 尤其"必须做什么"那类要求漏掉，课表会悄悄违规。
+      const reqSum = (r.warnings || []).find(w => w.indexOf('特殊要求汇总') === 0);
+      const reqBad = reqSum && reqSum.indexOf('未生效') > 0;
+      if (reqBad) {
+        const esc = s => String(s).replace(/[<>&]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]));
+        const notes = (r.warnings || [])
+          .filter(w => w.indexOf('特殊要求未生效') === 0 || w.indexOf('额外约束中有') === 0)
+          .map(w => '<li>' + esc(w) + '</li>').join('');
+        const banner = document.createElement('div');
+        banner.className = 'result-card req-banner';
+        banner.innerHTML =
+          '<div class="req-banner-title">⚠ ' + esc(reqSum.replace(/^特殊要求汇总：/, '')) + '</div>' +
+          '<div class="req-banner-sub">下面这些要求没有排进课表，请核对后再使用：</div>' +
+          (notes ? '<ul class="req-banner-list">' + notes + '</ul>' : '');
+        cards.appendChild(banner);
       }
 
       // 方案列表

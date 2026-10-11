@@ -629,6 +629,31 @@ textarea:focus { outline: 2px solid var(--primary-border); border-color: var(--p
   color: var(--warn-text);
 }
 
+/* ---------- 特殊要求未生效横幅（2026-10-11） ---------- */
+/* 用错误色（不是警告色）：课表少做了一条要求却没人发现，是最糟的失败方式。 */
+.req-banner {
+  border-color: var(--error-border);
+  background: var(--error-soft);
+}
+.req-banner-title {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--error-text);
+  margin-bottom: var(--sp-1);
+}
+.req-banner-sub {
+  font-size: var(--fs-xs);
+  color: var(--error-text);
+  margin-bottom: var(--sp-2);
+}
+.req-banner-list {
+  margin: 0;
+  padding-left: var(--sp-4);
+  font-size: var(--fs-xs);
+  color: var(--error-text);
+}
+.req-banner-list li { margin: var(--sp-1) 0; }
+
 /* ---------- 加载指示 ---------- */
 .spinner {
   display: inline-block;

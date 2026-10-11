@@ -163,7 +163,6 @@ class StructuredConstraint:
         if t == "teacher_no_double_day":
             return f"{tid_show} 周{days_txt} 不排连堂"
         if t == "class_unavailable":
-            d = self.days[0] if self.days else 0
             slot = ""
             if self.periods:
                 if self.periods == list(range(1, problem.config.schedule.morning_periods + 1)):
@@ -175,7 +174,8 @@ class StructuredConstraint:
                     slot = f"第{self.periods[0]}节 "
                 else:
                     slot = f"第{self.periods[0]}-{self.periods[-1]}节 "
-            return f"班级 {self.class_id} 周{'一二三四五'[d - 1] if d else '?'} {slot}不排课" \
+            # 2026-10-11：多天写法已支持，回显也要把每一天都列出来（原先只显示第一天）
+            return f"班级 {self.class_id} 周{days_txt or '?'} {slot}不排课" \
                    f"（这些格将显示为自习）"
         if t == "teacher_max_classes":
             return f"{tid_show} 最多带 {self.max_classes} 个班"
@@ -239,6 +239,9 @@ class Problem:
     # 走班（2026-10-09）：两个都为空 = 走班功能关闭，行为与之前完全一致
     walk_slots: List[WalkSlot] = field(default_factory=list)
     teaching_classes: List[TeachingClass] = field(default_factory=list)
+    # 特殊要求「覆盖度」（2026-10-11）：total / ok / bad / notes。
+    # 用来在结果文件里明确写出"N 条要求里几条没生效"，而不是让人从警告里自己找。
+    req_coverage: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def walk_enabled(self) -> bool:
@@ -679,26 +682,123 @@ def _parse_teacher_constraints(text, teachers, classes):
     return result, unparsed, unsupported
 
 
-def _extract_fenced_json(text: str):
-    """提取文本里的 ```json ... ``` 围栏块（裸 ``` 也认）。
+def _scan_balanced_json(text: str):
+    """扫出文本里**配对完整**的 {...} 片段并尝试解析。
 
-    返回 (解析结果列表, 删掉围栏块后的文本)。围栏块是「约束转换器」的粘贴通道：
-    不删掉的话，JSON 的每一行都会落进"不支持"告警里变成噪音。
+    返回 ([(起, 止, 对象)]，全部花括号位置集合)。只认真正能 json.loads 成功的块，
+    括号要配对、且跳过字符串里的花括号 —— 否则会把普通文字切坏。
     """
+    found = []
+    spans: List[Tuple[int, int]] = []
+    i, n = 0, len(text or "")
+    while i < n:
+        if text[i] != "{":
+            i += 1
+            continue
+        depth, j, in_str, esc = 0, i, False, False
+        while j < n:
+            ch = text[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j >= n or depth != 0:
+            i += 1
+            continue
+        chunk = text[i:j + 1]
+        try:
+            obj = json.loads(chunk)
+        except Exception:
+            i += 1
+            continue
+        if isinstance(obj, dict):
+            found.append((i, j + 1, obj))
+            spans.append((i, j + 1))
+            i = j + 1
+        else:
+            i += 1
+    return found, spans
+
+
+def _extract_fenced_json(text: str):
+    """提取文本里的 JSON 块。两种形态都认（2026-10-11 扩充）：
+
+    ① ```json ... ``` 围栏块（裸 ``` 也认）—— 手动/旧习惯；
+    ② **裸 JSON**（没有任何围栏）—— 这是「用 AI 转」提示词要求的输出形态
+       （提示词里写着"不要 markdown 代码块"）。
+
+    ⚠️ 此前只认 ①：AI 按提示词返回裸 JSON、用户原样粘回 → 一条都读不到，
+       而且因为 total=0，连"未生效"汇总都不会出现，**完全静默**。
+       实测确认这是主路径上的真实缺陷（2026-10-11 审计）。
+       现在 ② 也会被扫出来。
+
+    围栏改用**标记配对**扫描（2026-10-11）：原来的正则 `(.*?)` 会从第一个 `{`
+    一路吃到后面某个 `}`，于是**前面一个坏块会把后面一个完好块一起吞掉**
+    （实测：半截 JSON + 完整 JSON → 两块都白丢，还只有一条含糊告警）。
+    现在按 ``` 标记两两配对取内容，坏块只影响它自己，粘在一起的块也能分开。
+
+    返回 (解析结果列表, 删掉 JSON 块后的文本)。删掉是必须的：
+    不删的话 JSON 的每一行都会落进"不支持"告警里变成噪音。
+    """
+    text = text or ""
+    marks = list(re.finditer(r"```[^\n`]*", text))
     blocks: List[str] = []
+    keep: List[str] = []
+    last = 0
+    i = 0
+    while i + 1 < len(marks):
+        o, c = marks[i], marks[i + 1]
+        keep.append(text[last:o.start()])
+        blocks.append(text[o.end():c.start()])
+        last = c.end()
+        i += 2
+    if i < len(marks):                # 奇数个标记 = 最后一个围栏没闭合（复制漏了结尾）
+        o = marks[i]
+        keep.append(text[last:o.start()])
+        blocks.append(text[o.end():])
+        last = len(text)
+    keep.append(text[last:])
+    cleaned = "".join(keep)
 
-    def _grab(m):
-        blocks.append(m.group(1))
-        return ""
-
-    cleaned = re.sub(r"```(?:json)?\s*\n?(\{.*?\})\s*\n?```", _grab, text or "",
-                     flags=re.S)
     parsed = []
     for b in blocks:
+        b = b.strip()
+        if not b:
+            continue                  # 空围栏块直接跳过（不是错误）
         try:
             parsed.append(json.loads(b))
         except Exception:
-            parsed.append(b)   # 解析失败的原文，交给上层告警
+            parsed.append(b)          # 解析失败的原文，交给上层告警
+
+    if not parsed:
+        # 没有围栏 → 先试整段（最常见：用户只粘了 AI 返回的那一个对象）
+        stripped = (cleaned or "").strip()
+        if stripped.startswith("{"):
+            try:
+                obj = json.loads(stripped)
+                if isinstance(obj, dict):
+                    return [obj], ""
+            except Exception:
+                pass
+        # 再退一步：扫配对完整的 {…}（应对前后带说明文字、或与设置页追加的
+        # 「=== 额外硬约束 ===」段混在一起的情况）
+        found, spans = _scan_balanced_json(cleaned or "")
+        if found:
+            for i, j, obj in reversed(found):
+                cleaned = cleaned[:i] + cleaned[j:]
+            parsed = [obj for _i, _j, obj in found]
     return parsed, cleaned
 
 
@@ -723,36 +823,62 @@ def _validate_structured_item(item, teachers, class_ids, cfg):
             return token
         return _resolve_id(str(token), list(teachers))
 
+    # 写法容错（2026-10-11 审计后补）：
+    # AI / 教务实际会写出的花样远多于"整数列表"——`3`、`"3"`、`"7,8"`、
+    # `"6-8"`、`["周三"]`、`["星期一","星期五"]`。以前只认整数和整数列表，
+    # 其余全被拒（虽然每次都报了原因，但一条要求白丢太可惜）。
+    _WD = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "日": 7, "天": 7,
+           "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7}
+
+    def _coerce(raw, lo, hi, name, weekday=False):
+        """把各种写法归一成有序去重的整数列表。返回 (列表, 错误原因)。"""
+        if raw is None or raw == "":
+            return None, f"缺少 {name}"
+        items = raw if isinstance(raw, list) else [raw]
+        out: List[int] = []
+        for it in items:
+            if isinstance(it, bool):
+                return None, f"{name} 里的「{it}」应为 {lo}~{hi} 的整数"
+            if isinstance(it, int):
+                toks = [it]
+            elif isinstance(it, str):
+                toks = []
+                for piece in re.split(r"[,，、/;；\s]+", it.strip()):
+                    if not piece:
+                        continue
+                    m = re.fullmatch(r"(\d+)\s*[-~－]\s*(\d+)", piece)
+                    if m:                      # 区间，如 "6-8"
+                        toks.extend(range(int(m.group(1)), int(m.group(2)) + 1))
+                        continue
+                    if weekday:
+                        mw = re.fullmatch(r"(?:周|星期|礼拜)?([一二三四五六日天1-7])", piece)
+                        if mw:
+                            toks.append(_WD[mw.group(1)])
+                            continue
+                    if re.fullmatch(r"\d+", piece):
+                        toks.append(int(piece))
+                        continue
+                    hint = "，或「周三」「星期三」" if weekday else ""
+                    return None, f"{name} 里的「{piece}」看不懂（应为 {lo}~{hi} 的数字{hint}）"
+            else:
+                return None, f"{name} 里的「{it}」应为 {lo}~{hi} 的整数"
+            for v in toks:
+                if not (lo <= v <= hi):
+                    extra = "（本系统只排周一到周五）" if weekday and hi == NUM_DAYS else ""
+                    return None, f"{name} 里的「{v}」超出 {lo}~{hi}{extra}"
+                if v not in out:
+                    out.append(v)
+        if not out:
+            return None, f"{name} 为空"
+        return sorted(out), ""
+
     def _days(raw):
-        if raw is None:
-            return None, "缺少 days（1-5，周一到周五）"
-        if isinstance(raw, int):
-            raw = [raw]
-        if not isinstance(raw, list) or not raw:
-            return None, "days 应为非空列表（如 [2] 或 [1,3]）"
-        out = []
-        for d in raw:
-            if not isinstance(d, int) or isinstance(d, bool) or not (1 <= d <= NUM_DAYS):
-                return None, f"days 里的「{d}」不是 1-{NUM_DAYS} 的整数"
-            if d not in out:
-                out.append(d)
-        return out, ""
+        return _coerce(raw, 1, NUM_DAYS, "days", weekday=True)
 
     def _periods(raw):
         if raw in (None, [], ""):
             return [], ""       # 空 = 全天
-        if isinstance(raw, int):
-            raw = [raw]
-        if not isinstance(raw, list):
-            return None, "periods 应为节次列表（如 [6,7,8]）"
-        per_day = cfg.schedule.periods_per_day
-        out = []
-        for p in raw:
-            if not isinstance(p, int) or isinstance(p, bool) or not (1 <= p <= per_day):
-                return None, f"periods 里的「{p}」超出 1-{per_day} 节"
-            if p not in out:
-                out.append(p)
-        return sorted(out), ""
+        return _coerce(raw, 1, cfg.schedule.periods_per_day, "periods")
 
     if t == "assign_teacher":
         tid = _tid_ok(item.get("teacher"))
@@ -790,24 +916,37 @@ def _validate_structured_item(item, teachers, class_ids, cfg):
             if not cid2:
                 return None, f"班级「{cid}」不在「班级」表里"
             cid = cid2
-        day = item.get("day")
-        if isinstance(day, list):
-            return None, "day 应为单个整数（一天一条，多天请拆成多条）"
-        days, err = _days([day] if day is not None else None)
+        # 2026-10-11：原来只收 `day`（单个整数），写 days:[3,5] 时报错文案还是病句
+        # （`"day " + _days(None)` → "day 缺少 days（1-5…）"）。现在两者都收，
+        # 多天直接展开 —— 建模层本来就是按 days 列表逐天处理的。
+        raw = item.get("days")
+        if raw is None:
+            raw = item.get("day")
+        if raw is None:
+            return None, "缺少 day（哪天不排课；1-5 表示周一到周五，多天可写 days:[3,5]）"
+        days, err = _days(raw)
         if err:
-            return None, "day " + err
+            return None, f"day/days 写错了：{err}"
         periods, err = _periods(item.get("periods"))
         if err:
             return None, err
         return (t, {"class": cid, "days": days, "periods": periods})
 
     # teacher_max_classes
+    # 2026-10-11：类型名叫 teacher_max_classes，字段却必须写 max —— AI 极易
+    # 写成 max_classes，然后收到一句"max「None」应为 ≥1 的整数"（等于没说）。
+    # 现在两个字段名都收，报错也说清楚是什么东西。
     mx = item.get("max")
+    if mx is None:
+        mx = item.get("max_classes")
     tid = _tid_ok(item.get("teacher"))
     if not tid:
         return None, f"教师「{item.get('teacher')}」不在「教师」表里"
+    if isinstance(mx, str) and re.fullmatch(r"\d+", mx.strip()):
+        mx = int(mx.strip())
     if not isinstance(mx, int) or isinstance(mx, bool) or mx < 1:
-        return None, f"max「{mx}」应为 ≥1 的整数"
+        return None, (f"max 应为 ≥1 的整数（这位老师最多带几个班），"
+                      f"现在收到的是「{mx}」")
     return (t, {"teacher": tid, "max_classes": mx})
 
 
@@ -817,14 +956,31 @@ def load_structured_constraints(in_dir, requirements_text, teachers, classes, cf
       ① 输入目录可选文件 structured_requirements.json（约束转换器 --out 产出）；
       ② requirements.txt 里的 ```json 围栏块（转换器产出，可粘贴进「特殊要求」框）。
 
-    返回 (constraints, assign_overrides, 清理后的 requirements 文本)。
+    返回 (constraints, assign_overrides, 清理后的 requirements 文本, 覆盖度统计)。
     每条独立校验，不合法只丢那条并给出原因（协议 §8：无法解析 → 忽略 + 告警）。
+
+    覆盖度统计 cov（2026-10-11 新增）键：total / ok / failed / unrecognized / notes。
+    它是为了回答一个此前答不上来的问题：**这轮教务提的要求，到底几条生效了？**
     """
     constraints: List[StructuredConstraint] = []
     assign_overrides: Dict[Tuple[str, str], str] = {}
     sources: List[Tuple[str, Any]] = []
     class_ids = {c.id for c in classes}
+    cov: Dict[str, Any] = {"total": 0, "ok": 0, "failed": 0,
+                           "unrecognized": 0, "notes": []}
 
+    def _bad(why: str, note: str = "") -> None:
+        """记一条"这段没能生效"：同时进警告与覆盖度统计（2026-10-11）。
+        以前这些路径有的只告警、有的什么都不说，口径不统一 → 教务看不出总数。
+        """
+        cov["total"] += 1
+        cov["failed"] += 1
+        if note:
+            cov["notes"].append(note)
+        warnings.append(f"特殊要求未生效：{why}")
+
+    # 「标记配对」取块后，每段围栏内容都会走到下面的解析；
+    # 解析不出来就变成字符串 → 被 _bad 记一笔，不会再出现"有围栏却悄无声息"。
     fenced, cleaned = _extract_fenced_json(requirements_text)
     for i, data in enumerate(fenced, 1):
         sources.append((f"requirements.txt 围栏块{i}", data))
@@ -834,31 +990,58 @@ def load_structured_constraints(in_dir, requirements_text, teachers, classes, cf
             with open(path, "r", encoding="utf-8-sig") as f:
                 sources.append(("structured_requirements.json", json.load(f)))
         except Exception as e:
-            warnings.append(f"structured_requirements.json 解析失败，已忽略：{e}")
+            _bad(f"structured_requirements.json 解析失败，已忽略：{e}")
 
     for label, data in sources:
         if isinstance(data, str):
-            warnings.append(f"{label}不是合法 JSON，已忽略（AI 返回的内容要存成纯 JSON）")
+            _bad(f"{label} 里那段不是合法 JSON，已忽略"
+                 f"（常见原因：复制时漏了字符、或 AI 返回被截断）",
+                 f"不是合法 JSON：{data.strip()[:60]}")
             continue
         if not isinstance(data, dict):
-            warnings.append(f"{label}格式不对（应为 {{\"version\":…, \"constraints\":[…]}}），已忽略")
+            _bad(f"{label} 格式不对（应为 {{\"version\":…, \"constraints\":[…]}}），已忽略")
             continue
         version = data.get("version", 1)
         if version != 1:
-            warnings.append(f"{label}的 version={version}，本引擎只认 v1，该块已忽略")
+            _bad(f"{label} 的 version={version}，本引擎只认 v1，该块已忽略")
             continue
+
+        # ★ 2026-10-11 修的漏口：AI 诚实交回的 `unrecognized` 必须读出来。
+        #   提示词里**是我们自己**要求它「认不出、不属于这 5 类的一律原句放进
+        #   unrecognized，绝对不要编造」—— 结果引擎从来不读这个字段：
+        #   AI 报了警、软件把报警丢了 → 教务以为全都生效了。
+        #   这是最糟的失败方式（比直接报错还糟）：课表少做了一条要求却看不出来。
+        for raw in (data.get("unrecognized") or []):
+            txt = str(raw).strip()
+            if not txt:
+                continue
+            cov["total"] += 1
+            cov["unrecognized"] += 1
+            cov["notes"].append(f"AI 说它转不了：{txt}")
+            warnings.append(
+                f"特殊要求未生效：AI 说这条它转不了（不属于目前支持的 5 类）——「{txt}」")
+
         items = data.get("constraints")
         if items is None:
+            # 原来这里直接 continue —— 若 AI 把所有要求都判成 unrecognized、
+            # 只返回 unrecognized，整块会被**完全静默**丢掉。现在必须说话。
+            if not (data.get("unrecognized") or []):
+                _bad(f"{label} 里既没有 constraints 也没有 unrecognized，该块已忽略"
+                     f"（AI 返回的内容可能不完整，建议重转一次）")
             continue
         if not isinstance(items, list):
-            warnings.append(f"{label}的 constraints 不是列表，已忽略")
+            _bad(f"{label} 的 constraints 不是列表，已忽略")
             continue
         for idx, item in enumerate(items, 1):
+            cov["total"] += 1
             t, fields = _validate_structured_item(item, teachers, class_ids, cfg)
             if t is None:
+                cov["failed"] += 1
                 show = json.dumps(item, ensure_ascii=False)
                 show = show if len(show) <= 60 else show[:60] + "…"
-                warnings.append(f"结构化约束第{idx}条未生效：{fields}（{show}）")
+                cov["notes"].append(f"这条写法不合法：{show}")
+                warnings.append(
+                    f"特殊要求未生效：{label} 第{idx}条写法不合法 —— {fields}（{show}）")
                 continue
             if t == "assign_teacher":
                 key = (fields["class"], fields["subject"])
@@ -867,6 +1050,9 @@ def load_structured_constraints(in_dir, requirements_text, teachers, classes, cf
                         f"{label}第{idx}条与更早的指定冲突"
                         f"（{key[0]}{key[1]}已指定给 {assign_overrides[key]}），"
                         f"以本条为准")
+                    cov["total"] -= 1        # 被覆盖掉的那条不再单独算一条
+                elif key not in assign_overrides:
+                    cov["ok"] += 1
                 assign_overrides[key] = fields["teacher"]
                 continue
             constraints.append(StructuredConstraint(
@@ -889,7 +1075,10 @@ def load_structured_constraints(in_dir, requirements_text, teachers, classes, cf
             continue
         seen.add(key)
         uniq.append(c)
-    return uniq, assign_overrides, cleaned
+    # 去重掉的那些不再单独算一条要求（否则汇总里的"未生效"会凭空多出来）
+    cov["total"] -= (len(constraints) - len(uniq))
+    cov["ok"] += len(uniq)
+    return uniq, assign_overrides, cleaned, cov
 
 
 def apply_structured_double_bans(courses, structured, teachers, cfg, warnings,
@@ -1261,7 +1450,7 @@ def load_problem(in_dir):
     # 结构化约束（双通道）：① 输入目录可选文件 structured_requirements.json
     # ② requirements.txt 里的 ```json 围栏块（约束转换器产出）。
     # 必须在解析教师指定之前做——围栏块要从文本里剥掉，assign 类要并入指定任课。
-    structured_reqs, assign_struct, requirements = load_structured_constraints(
+    structured_reqs, assign_struct, requirements, req_cov = load_structured_constraints(
         in_dir, requirements, teachers, classes, cfg, warnings_list)
     teacher_constraints, unparsed_specs, unsupported_specs = _parse_teacher_constraints(
         requirements, teachers, classes)
@@ -1406,10 +1595,31 @@ def load_problem(in_dir):
             f"已接收 {len(structured_reqs)} 条结构化约束（{detail}），"
             f"建模时生效并逐条回显；校验器会对其复核")
 
+    # ---- 特殊要求「覆盖度」汇总（2026-10-11）----
+    # 为什么要有这一行：此前"哪条要求没生效"只散落在若干条警告里，教务得一条条读，
+    # 很容易漏（尤其"必须做什么"那类要求没生效 → 课表悄悄违反要求却看不出来）。
+    # 现在给出一个明确数字，并且会被写进 result.xlsx 的「总览」页。
+    req_bad_notes: List[str] = list(req_cov.get("notes") or [])
+    req_bad_notes += [f"像是教师指定但没看懂：{x}" for x in unparsed_specs]
+    req_bad_notes += [f"这类自然语言目前不支持：{x}" for x in unsupported_specs]
+    req_total = (int(req_cov.get("total", 0))
+                 + len(unparsed_specs) + len(unsupported_specs))
+    req_ok = int(req_cov.get("ok", 0))
+    req_bad = max(0, req_total - req_ok)
+    if req_total:
+        if req_bad:
+            warnings_list.append(
+                f"特殊要求汇总：共 {req_total} 条 —— 生效 {req_ok} 条、未生效 {req_bad} 条。"
+                f"未生效的要求不会被排进课表，请核对后再使用。")
+        else:
+            warnings_list.append(f"特殊要求汇总：共 {req_total} 条，全部生效。")
+
     p = Problem(classes=classes, teachers=teachers, courses=courses,
                 requirements=requirements, config=cfg, warnings=warnings_list,
                 hint_assign=hint_assign, structured=structured_reqs,
-                walk_slots=walk_slots, teaching_classes=teaching_classes)
+                walk_slots=walk_slots, teaching_classes=teaching_classes,
+                req_coverage={"total": req_total, "ok": req_ok, "bad": req_bad,
+                              "notes": req_bad_notes})
     _post_process(p)
     return p
 

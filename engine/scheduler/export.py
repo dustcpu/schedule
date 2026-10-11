@@ -37,6 +37,11 @@ WALK_FILL_SECOND = "FFEB9C"
 
 
 # ---------------------------------------------------------------- 字体
+def _esc(s: str) -> str:
+    """转义 reportlab 段落里的最小 HTML（用户文本可能含 & < >）。"""
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
 def register_font() -> str:
     """注册中文字体，失败退回 Helvetica（PDF 不允许中文乱码，见协议 §4）。"""
     for name, path in (
@@ -64,14 +69,39 @@ def write_xlsx(path: str, plans: List[Plan], problem: Problem) -> None:
     thin = Side(style="thin", color="9CA3AF")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
+    # 特殊要求「覆盖度」提示（2026-10-11）
+    # 只有真的存在"未生效"时才占位 —— 大多数情况（没用特殊要求 / 全部生效）
+    # 布局与以前逐字一致，零回归。写在表格**上方**：教务打开文件看的就是第一屏。
+    cov = problem.req_coverage or {}
+    n_bad = int(cov.get("bad", 0) or 0)
+    notes = [str(x) for x in (cov.get("notes") or [])][:10]
+    top = 1
+    if n_bad:
+        warn_font = Font(bold=True, color="9C0006")
+        warn_fill = PatternFill("solid", fgColor="FFC7CE")
+        c = ws.cell(row=1, column=1,
+                    value=f"⚠ 特殊要求共 {cov.get('total', 0)} 条，"
+                          f"其中 {n_bad} 条没有生效（不会排进课表，请核对后再使用）")
+        c.font = warn_font
+        c.fill = warn_fill
+        c.alignment = Alignment(horizontal="left", vertical="center")
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=4)
+        ws.row_dimensions[1].height = 20
+        for k, note in enumerate(notes, start=2):
+            cc = ws.cell(row=k, column=1, value="· " + note)
+            cc.font = Font(color="9C0006")
+            cc.alignment = Alignment(horizontal="left", vertical="center")
+            ws.merge_cells(start_row=k, start_column=1, end_row=k, end_column=4)
+        top = 2 + len(notes) + 1          # 空一行，再放方案表
+
     headers = ["编号", "方案名", "评分", "特点"]
     for j, h in enumerate(headers, start=1):
-        c = ws.cell(row=1, column=j, value=h)
+        c = ws.cell(row=top, column=j, value=h)
         c.font = Font(bold=True, color="FFFFFF")
         c.fill = PatternFill("solid", fgColor=HEADER_FILL)
         c.alignment = Alignment(horizontal="center", vertical="center")
         c.border = border
-    for i, p in enumerate(plans, start=2):
+    for i, p in enumerate(plans, start=top + 1):
         vals = [p.index, p.name, p.score, p.note]
         for j, v in enumerate(vals, start=1):
             c = ws.cell(row=i, column=j, value=v)
@@ -330,6 +360,19 @@ def write_pdf(path: str, task_id: str, plans: List[Plan], problem: Problem,
     if requirements:
         story.append(Spacer(1, 3 * mm))
         story.append(Paragraph(f"特殊要求：{requirements[:60]}", body))
+
+    # 特殊要求「覆盖度」提示（2026-10-11）：与 result.xlsx 的「总览」页同一口径 ——
+    # 只要存在"未生效"的要求就红字列出，避免课表悄悄少了要求、而看的人不知道。
+    cov = problem.req_coverage or {}
+    if int(cov.get("bad", 0) or 0):
+        story.append(Spacer(1, 3 * mm))
+        story.append(Paragraph(
+            f'<font color="#9C0006"><b>⚠ 特殊要求共 {cov.get("total", 0)} 条，'
+            f'其中 {cov.get("bad")} 条没有生效（不会排进课表，请核对后再使用）：</b></font>',
+            body))
+        for note in [str(x) for x in (cov.get("notes") or [])][:10]:
+            story.append(Paragraph(
+                f'<font color="#9C0006">· {_esc(note)}</font>', body))
     story.append(Spacer(1, 5 * mm))
 
     data = [["编号", "方案名", "评分", "特点"]]
