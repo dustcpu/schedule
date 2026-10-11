@@ -87,6 +87,10 @@
           <ul>
             <li><code>days</code> 用 1~5 表示周一到周五；<code>periods</code> 省略＝全天，
                 节次 1~8（上午 1~5、下午 6~8）</li>
+            <li><b>有行政职务的老师要避开会议</b> —— 把要开会的那几节写进 <code>periods</code> 就行。
+                例如「周三第 7、8 节开行政会」，写成
+                <code>{"type":"teacher_unavailable","teacher":"T30","days":[3],"periods":[7,8]}</code>；
+                整个半天或整天没空就省掉 <code>periods</code>（只写 <code>days</code>）</li>
             <li>不想手写 JSON？用下面「不会写？用 AI 帮你转」——它会生成一段
                 <b>姓名自动换成编号</b>的提示词，复制给任意 AI 即可</li>
             <li>写错的那条会被单独跳过并说明原因，不影响其它条目</li>
@@ -303,7 +307,8 @@
 
 1. 指定任课
    {"type":"assign_teacher","teacher":"T30","class":"C05","subject":"数学"}
-2. 教师某天/某节不上课（periods 省略 = 全天）
+2. 教师某天/某节不上课（periods 省略 = 全天。常用于「某老师要开行政会 / 有其它工作，
+   某几节没空」这类要求；如"周三第7、8节开会"就写 days:[3], periods:[7,8]）
    {"type":"teacher_unavailable","teacher":"T30","days":[2],"periods":[6,7,8]}
 3. 教师不想某天上连堂
    {"type":"teacher_no_double_day","teacher":"T30","days":[2]}
