@@ -9,7 +9,8 @@
      并塞进用户当时的两行「特殊要求」（用来同时验证告警话术）
   2) 跑 engine.exe（没有就退回源码 engine.py）
   3) 用 verify_hard.py --xlsx 校验**交付出去的** result.xlsx（H1-H5）
-  4) 独立再查一遍：课表格子是否「学科+教师」两行、免教师学科是否干净、任课表是否还在
+  4) 独立再查一遍：课表格子是否为单行学科（走班格才是多行）、任课表 sheet 是否齐全、
+     免教师学科有没有被塞教师
 
 全程只读仓库、只在系统临时目录写东西。
 """
@@ -103,27 +104,50 @@ print(f"\n  {'✔' if ok2 else '✘'} verify_hard")
 print()
 print("=" * 78)
 print("第 3 步：独立再查一遍交付文件")
+# ⚠️ 2026-10-11 修：这一段原先期望课表格子里是「学科+教师」两行（with_nl > 0），
+#    但格子从 da23024（走班制 + 课表改为横向总表）起就**只放学科**，教师挪到了
+#    独立的「任课表N」sheet —— verify_hard 当时同步改了，这个冒烟脚本没跟上，
+#    于是这个门禁一直是红的（红的门禁等于没有门禁）。现在按**当前格式**重写：
+#      ① 普通课格 = 单个学科名（不含换行）；只有走班格才是多行「学科 → 去向」
+#      ② 「任课表N」sheet 还在，列是学科、行是班级，且填了教师
+#      ③ 免教师学科（体育/艺术/班会/自习…）不得在任课表里被塞教师
 from openpyxl import load_workbook
 NO_T = {"体育", "体育活动", "艺术", "音乐", "美术", "信息", "信息技术", "通用技术", "心理",
         "班会", "研究性学习", "校本课", "自习", "书法", "劳动", "生涯规划"}
 wb = load_workbook(os.path.join(out, "result.xlsx"))
+
 ws = wb["方案1"]
-with_nl = no_teacher_bad = 0
-sample = None
-for row in ws.iter_rows(values_only=True):
+n_subj = n_walk = bad_cell = 0
+for row in ws.iter_rows(min_row=2, values_only=True):
     for v in row:
-        if isinstance(v, str) and "\n" in v:
-            with_nl += 1
-            subj, teacher = v.split("\n", 1)
-            if subj.strip() in NO_T or not teacher.strip():
-                no_teacher_bad += 1
-            if sample is None:
-                sample = v
+        if not isinstance(v, str) or not v.strip():
+            continue
+        if "→" in v:
+            n_walk += 1          # 走班格：多行「学科 → 去向」是刻意设计，允许
+        elif "\n" in v:
+            bad_cell += 1        # 普通课格出现换行 = 老格式残留
+        else:
+            n_subj += 1
+
+sheets = [s for s in wb.sheetnames if s.startswith("任课表")]
+asg = wb["任课表1"] if "任课表1" in wb.sheetnames else None
+asg_rows = list(asg.iter_rows(values_only=True)) if asg is not None else []
+asg_hdr = list(asg_rows[0]) if asg_rows else []
+asg_subjects = [h for h in asg_hdr[2:] if h]
+n_class_rows = sum(1 for r in asg_rows[1:] if r and r[0])
+n_teacher = sum(1 for r in asg_rows[1:] for v in r[2:]
+                if isinstance(v, str) and v.strip() and v.strip() != "—")
+no_t_in_asg = sum(1 for i, h in enumerate(asg_hdr) if i >= 2 and h in NO_T
+                  for r in asg_rows[1:] if r and r[i])
 wb.close()
-ok3 = with_nl > 0 and no_teacher_bad == 0
-print(f"  「学科+教师」两行的格子: {with_nl} 个；免教师学科混进教师/空教师: {no_teacher_bad} 个")
-print(f"  抽样: {sample!r}")
-print(f"  {'✔' if ok3 else '✘'} 课表两行显示")
+
+print(f"  课表格子：普通课 {n_subj} 个（单行学科）｜走班格 {n_walk} 个｜"
+      f"带换行的普通格 {bad_cell} 个（应为 0）")
+print(f"  任课表 sheet: {sheets}｜学科列 {len(asg_subjects)} 门｜班级行 {n_class_rows}｜"
+      f"已填教师 {n_teacher} 处｜免教师学科被塞教师 {no_t_in_asg} 处（应为 0）")
+ok3 = (bad_cell == 0 and n_subj > 0 and asg is not None and bool(sheets)
+       and n_class_rows > 0 and n_teacher > 0 and no_t_in_asg == 0)
+print(f"  {'✔' if ok3 else '✘'} 课表格式与任课表")
 
 print()
 print("=" * 78)
