@@ -385,9 +385,12 @@ def build_model(p: Problem) -> ModelBundle:
                 model.Add(sum(vs) >= 1)
                 covered += 1
             if covered:
+                # ⚠️ 措辞必须是"建了约束"，不能说"都排到了" —— 这里是**建模阶段**，
+                # 求解还没开始；2026-10-16 实测出现过"这句说已生效、随后 INFEASIBLE"
+                # 的矛盾（班主任全集中在同一门连堂学科时）。
                 warnings.append(
-                    f"班主任必须教自己带的班：已生效 —— {covered} 个班的班主任都排到了"
-                    f"本班的正式课（班会的固定课不计）")
+                    f"班主任必须教自己带的班：已为 {covered} 个班加上硬约束"
+                    f"（要求班主任在本班至少上 1 节正式课，班会的固定课不计）")
             if uncovered:
                 warnings.append(
                     f"班主任必须教自己带的班：另有 {uncovered} 个班没能覆盖"

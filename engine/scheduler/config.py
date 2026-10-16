@@ -70,7 +70,8 @@ def _fmt_tm(x: int) -> str:
 def compute_period_labels(s: ScheduleRule) -> List[str]:
     """计算每节的时钟标签。
 
-    修正 mock_engine.py 的 R2 缺陷：上午排完后必须重置到 afternoon_start，
+    修正早期占位引擎（mock_engine.py，2026-10-16 已删除）的 R2 缺陷：
+    上午排完后必须重置到 afternoon_start，
     否则午休缺口丢失、下午节次整体前移约 2 小时。
     """
     labels: List[str] = []

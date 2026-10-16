@@ -1,6 +1,6 @@
 # 排课助手
 
-> 版本：v0.1.14
+> 版本：v0.1.15
 > 作者：Dust.
 > 技术栈：Tauri 2（Rust + 原生 HTML/CSS/JS）+ Python 排课引擎（OR-Tools CP-SAT）
 
@@ -88,7 +88,6 @@ schedule/
 │   ├── validate_input.py        # 输入预检的实现；由外壳经 `engine --validate <xlsx>`
 │   │                            #   子命令调用（不再是外壳直接起 python 跑它）
 │   ├── verify_hard.py           # 硬约束校验工具
-│   ├── mock_engine.py           # 开发占位引擎（找不到真引擎时的兜底）
 │   ├── make_sample_input.py     # 生成示例输入
 │   ├── input_template.md        # 输入字段说明与校验规则
 │   ├── scheduler/               # 引擎核心

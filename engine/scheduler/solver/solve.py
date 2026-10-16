@@ -241,8 +241,15 @@ def solve_plans(bundle: ModelBundle, log=None) -> Tuple[List[Plan], List[str], s
             last_status = "FEASIBLE"
         elif status == cp_model.INFEASIBLE:
             last_status = "INFEASIBLE"
+            # 开了「班主任须在自己班任课」时给一句可操作的提示 —— 它是硬约束，
+            # 且 2026-10-16 实测：班主任全集中在同一门连堂学科时会让 25 班整表无解，
+            # 而这条开关在设置页里，用户很难自己联想到。
+            hint = ("（提示：本次开着「班主任须在自己班任课」，它是硬约束，"
+                    "可先在设置里关掉它再试一次）"
+                    if getattr(cfg, "homeroom_must_teach_own", False) else "")
             warnings.append(
-                f"方案「{pname}」无可行解（约束过严，或与已生成方案的差异要求冲突），已跳过")
+                f"方案「{pname}」无可行解（约束过严，或与已生成方案的差异要求冲突），"
+                f"已跳过{hint}")
             continue
         else:  # UNKNOWN / MODEL_INVALID
             last_status = "UNKNOWN"
