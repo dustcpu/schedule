@@ -17,7 +17,7 @@ sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="repla
 
 EXE = sys.argv[1]
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))   # 仓库根
+REPO = os.path.abspath(os.path.join(HERE, ".."))          # 仓库根（本脚本已移入 工具/）   # 仓库根
 SRC = os.path.join(REPO, "engine", "test_input_25_new", "input.xlsx")
 # 工作区放系统临时目录，别把测试产物写进仓库
 BASE = os.path.join(tempfile.gettempdir(), "paike_guard_ab")

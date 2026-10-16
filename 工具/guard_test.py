@@ -25,7 +25,7 @@ EXE = sys.argv[1]
 # 既能测打包好的 exe，也能直接测源码：传 .py 就用 python 跑它
 CMD = [r"D:\python\python.exe", EXE] if EXE.lower().endswith(".py") else [EXE]
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))   # 仓库根（脚本在 测试存档/…/复现脚本/）
+REPO = os.path.abspath(os.path.join(HERE, ".."))          # 仓库根（本脚本已移入 工具/）   # 仓库根（脚本在 测试存档/…/复现脚本/）
 SRC_XLSX = os.path.join(REPO, "engine", "test_input_25_new", "input.xlsx")
 # 工作区放系统临时目录，别把测试产物写进仓库
 BASE = os.path.join(tempfile.gettempdir(), "paike_guard_work")

@@ -15,7 +15,7 @@ import tempfile
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))   # 仓库根
+REPO = os.path.abspath(os.path.join(HERE, ".."))          # 仓库根（本脚本已移入 工具/）   # 仓库根
 ENGINE = os.path.join(REPO, "engine")
 SRC_XLSX = os.path.join(ENGINE, "test_input_25_new", "input.xlsx")
 sys.path.insert(0, ENGINE)

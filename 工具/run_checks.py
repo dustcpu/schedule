@@ -12,7 +12,9 @@
   2) 「信息课」等免教师学科 + 归一化 + 一次真实小排课        （issue_probe）
   3) 约束转换器：自然语言 → 结构化约束的词典自测             （约束转换器/测试语料/自测.py）
   4) 打包好的 engine.exe 健壮性：异常不弹框、都写 status.json （guard_test）
-  5) --full：25 班完整排课 + verify_hard 校验交付文件
+  5) 高风险功能：走班 / 结构化约束 / H29 班主任 / --validate  （feature_probe，2026-10-16 新增）
+  6) 恶意 xlsx / XSS：载荷不能触发脚本，转义与白名单在位     （check_xss，2026-10-16 新增）
+  7) --full：25 班完整排课 + verify_hard 校验交付文件
 """
 import io
 import os
@@ -25,8 +27,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))   # 本文件所在目录：�
 REPO = os.path.dirname(HERE)                        # 仓库根
 FULL = "--full" in sys.argv
 
-SCRIPTS_DIR_1 = os.path.join(REPO, "测试存档", "2026-10-01-用户实测问题复现", "复现脚本")
-SCRIPTS_DIR_2 = os.path.join(REPO, "测试存档", "2026-10-01-引擎异常兜底加固", "复现脚本")
+# ⚠️ 2026-10-16：原先这两个脚本挂在「测试存档/2026-10-01-*/复现脚本/」下 ——
+# 回归门禁依赖一个按日期归档的目录很脆（谁清理档案就把门禁弄坏了）。
+# 已统一移进 工具/，与其它检查并列。
+SCRIPTS_DIR_1 = HERE
+SCRIPTS_DIR_2 = HERE
 ENGINE_EXE = os.path.join(REPO, "engine", "dist", "engine.exe")
 
 results = []
@@ -99,15 +104,31 @@ run_script(
     forbid=("Traceback", "ValueError", "又弹模态框"),
 )
 
-# 5) 可选：完整冒烟
+# 5) 高风险功能（走班 / 结构化约束 / H29 / --validate）—— 2026-10-16 补的覆盖盲区
+run_script(
+    "5) 高风险功能（走班 / 结构化约束 / H29 班主任 / --validate）",
+    os.path.join(HERE, "feature_probe.py"),
+    expect=["全部通过"],
+    forbid=("Traceback", "ValueError", "项未通过"),
+)
+
+# 6) 恶意 xlsx / XSS（2026-10-16 队友审计后新增）
+run_script(
+    "6) 恶意 xlsx / XSS（载荷不触发脚本、转义与白名单在位）",
+    os.path.join(HERE, "check_xss.py"),
+    expect=["全部通过"],
+    forbid=("Traceback", "ValueError", "项未通过"),
+)
+
+# 7) 可选：完整冒烟
 if FULL:
     run_script(
-        "5) 25 班完整排课 + verify_hard 校验交付文件",
+        "7) 25 班完整排课 + verify_hard 校验交付文件",
         os.path.join(HERE, "run_full_smoke.py"),
         expect=["交付文件校验通过"],
     )
 else:
-    print("\n（提示：要跑约 3 分钟的完整冒烟，请执行：python run_checks.py --full）")
+    print("\n（提示：要跑约 4 分钟的完整冒烟，请执行：python run_checks.py --full）")
 
 # ---- 汇总 ----
 print("\n" + "=" * 78)

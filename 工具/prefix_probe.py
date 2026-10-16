@@ -18,7 +18,7 @@ import sys
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))   # 仓库根
+REPO = os.path.abspath(os.path.join(HERE, ".."))          # 仓库根（本脚本已移入 工具/）   # 仓库根
 sys.path.insert(0, os.path.join(REPO, "engine"))
 
 from scheduler.data.load import _parse_teacher_constraints, TeacherInfo, ClassInfo
