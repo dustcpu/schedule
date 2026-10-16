@@ -140,7 +140,7 @@
     <section class="card">
       <div class="step">关于</div>
       <div class="about">
-        <p><strong>排课助手</strong> <span id="app-version">v0.1.14</span></p>
+        <p><strong>排课助手</strong> <span id="app-version">v0.1.15</span></p>
         <p>作者：Dust.</p>
         <p>本程序平时不联网、不上传任何数据；只有你点「检查更新」时，才会向仓库查一次版本号。</p>
         <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
@@ -171,6 +171,16 @@
       hard_limits: null
     };
 
+    // 统一转义（2026-10-16）：下面 ${fc.subject} / ${fc.note} 是**拼进 HTML 属性值**的，
+    // 只要值里出现引号就能闭合属性、再塞事件处理器（`" onmouseover=...`）。
+    // 这些值来自用户自己填的「固定课」，也可能来自别人给的配置，必须转义。
+    // 属性上下文里引号同样要转 —— 所以 esc 连 " 和 ' 一起处理。
+    function esc(s) {
+      return String(s == null ? '' : s).replace(/[<>&"']/g, c => ({
+        '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
     function renderFixedList() {
       const list = $('fixed-list');
       list.innerHTML = '';
@@ -182,9 +192,9 @@
           <select data-idx="${idx}" data-f="day">
             ${days.map((d,i)=>`<option value="${i}" ${fc.day==i?'selected':''}>${d||'选'}</option>`).join('')}
           </select>
-          <input type="number" data-idx="${idx}" data-f="period" value="${fc.period}" min="1" max="8" placeholder="节次">
-          <input type="text" data-idx="${idx}" data-f="subject" value="${fc.subject}" placeholder="科目">
-          <input type="text" data-idx="${idx}" data-f="note" value="${fc.note}" placeholder="备注">
+          <input type="number" data-idx="${idx}" data-f="period" value="${esc(fc.period)}" min="1" max="8" placeholder="节次">
+          <input type="text" data-idx="${idx}" data-f="subject" value="${esc(fc.subject)}" placeholder="科目">
+          <input type="text" data-idx="${idx}" data-f="note" value="${esc(fc.note)}" placeholder="备注">
           <button class="small-btn" data-del="${idx}">删</button>
         `;
         list.appendChild(row);
@@ -377,15 +387,19 @@
       box.appendChild(open);
     };
 
+    // ⚠️ 隐藏设置窗走应用自己的命令（hide_settings），**不能**用
+    // `window.__TAURI__.window.getCurrentWindow().hide()`：本项目没配
+    // `src-tauri/capabilities/`，core 插件的 window API 会被 ACL **静默拒绝**，
+    // 表现就是设置窗赖着不走（2026-10-16 审计）。应用命令不走 ACL。
     $('btn-show-tutorial').onclick = async () => {
       await invoke('show_tutorial');
-      await window.__TAURI__.window.getCurrentWindow().hide();
+      await invoke('hide_settings');
     };
 
     $('btn-back').onclick = async () => {
       await save();
       await invoke('show_main');
-      await window.__TAURI__.window.getCurrentWindow().hide();
+      await invoke('hide_settings');
     };
 
     load();

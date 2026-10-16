@@ -208,6 +208,20 @@
       invoke('log_frontend_error', { scope, message: msg }).catch(() => {});
     }
 
+    // ---- 统一转义（2026-10-16）----
+    // ⚠️ 凡是要拼进 innerHTML 的**动态文本**一律过这里，一处漏就是 XSS。
+    // 本项目里的动态文本很危险：教师ID / 班级ID / 学科名都来自 input.xlsx，
+    // 而这份 xlsx 可能是"同事发来的"。引擎的报错文本会回显这些名字，若原样塞进
+    // innerHTML，`<img src=x onerror=...>` 就能执行；再叠加
+    // ① tauri.conf.json 的 csp=null ② withGlobalTauri=true，
+    // 注入的脚本可以直接调所有自定义命令（含 open_url）→ 变成任意命令执行。
+    // 用 function 声明（会提升），任何位置调用都安全。
+    function esc(s) {
+      return String(s == null ? '' : s).replace(/[<>&"']/g, c => ({
+        '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
     // ---- 排课进度条（2026-10-01）----
     // ⚠️ 用「轮询 get_progress」而不是 Tauri 事件：本项目的 webview 没有配置
     //    capabilities（src-tauri/capabilities/ 不存在），Tauri 2 里事件 API 属于
@@ -282,8 +296,11 @@
       if (t.length && c.length) {
         $('spec-example').textContent = t[0] + '教' + c[0] + '英语';
         $('spec-example2').textContent = t[0] + '=' + c[0] + '英语';
-        box.innerHTML = '你这份表里的写法是 —— 教师ID：<code>' + t.join('</code>、<code>') +
-          '</code>；班级ID：<code>' + c.join('</code>、<code>') + '</code>。照抄这个格式即可。';
+        // 这些 ID 来自 input.xlsx，必须转义后再拼（见 esc 的说明）
+        box.innerHTML = '你这份表里的写法是 —— 教师ID：<code>' +
+          t.map(esc).join('</code>、<code>') +
+          '</code>；班级ID：<code>' + c.map(esc).join('</code>、<code>') +
+          '</code>。照抄这个格式即可。';
         box.classList.add('spec-ids-ok');
       } else {
         box.textContent = '选好输入文件后，这里会用你表里真实的教师ID、班级ID举例。';
@@ -401,10 +418,13 @@
     let inputPath = null;
     let outputDir = null;
     let currentConfig = null;
-    // 已经检查过的文件路径。预检要起一次引擎（105MB onefile，解包几秒），
-    // 而 refreshConfig 每次回主面板都会跑一次（开一次设置回来就跑一次），
+    // 已经检查过的文件路径 + 那次检查的结论。预检要起一次引擎（105MB onefile，
+    // 解包几秒），而 refreshConfig 每次回主面板都会跑一次（开一次设置回来就跑一次），
     // 同一个文件没必要反复查。用户显式重选文件时传 force=true 强制重查。
+    // ⚠️ 必须把**结论**一起缓存（2026-10-16）：以前只缓存 path，于是"同一个文件
+    //    第二次点开始排课"时预检被跳过、也没人知道它到底合不合格。
     let lastValidatedPath = null;
+    let lastValidatedOk = false;
 
     // 特殊要求自动保存到 localStorage，下次打开自动恢复
     // ⚠️ $ 必须已在上面声明：此前 $ 声明在本段之后，这里取 $ 会抛 ReferenceError，
@@ -414,7 +434,9 @@
       if (saved) $('requirements').value = saved;
     } catch (e) {}
 
-    const DAY_NAMES = ['', '周一', '周二', '周三', '周四', '周五'];
+    // 一周 7 天：设置页的「连堂日」下拉能选到周六/周日（虽然引擎只排周一到周五），
+    // 天数组短了会把 undefined 拼进提示语里（2026-10-16 审计）。
+    const DAY_NAMES = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 
     async function refreshConfig() {
       currentConfig = await invoke('get_config');
@@ -432,7 +454,9 @@
       const s = hl.schedule;
       const c = hl.consecutive;
       const home = hl.classes && hl.classes.homeroom_must_teach_own;
-      const text = `当前生效：${s.periods_per_day}节/天，上午${s.morning_start}-${s.morning_end}，下午${s.afternoon_start}-${s.afternoon_end}；连堂：${DAY_NAMES[c.math_day]}数学、${DAY_NAMES[c.chinese_day]}语文、${DAY_NAMES[c.english_day]}英语`
+      // 天数组可能越界（比如配置里存了 0 或 >7），兜一下，别把 undefined 显示给教务
+      const dayName = d => DAY_NAMES[d] || '—';
+      const text = `当前生效：${s.periods_per_day}节/天，上午${s.morning_start}-${s.morning_end}，下午${s.afternoon_start}-${s.afternoon_end}；连堂：${dayName(c.math_day)}数学、${dayName(c.chinese_day)}语文、${dayName(c.english_day)}英语`
         + (home ? '；班主任教自己班：开' : '');
       $('hl-text').textContent = text;
     }
@@ -460,8 +484,10 @@
     // 用户只有点了「开始排课」、等上几分钟，才知道数据有问题。
     // 这里把它接上：选完文件立刻检查，把问题挡在排课之前。
     async function validateSelectedFile(path, force) {
-      if (!force && path === lastValidatedPath) return;   // 同一个文件不重复查
+      // 返回 true = 这个文件能用来排课。调用方（btn-run）据此决定放不放行。
+      if (!force && path === lastValidatedPath) return lastValidatedOk;
       lastValidatedPath = path;
+      lastValidatedOk = false;
       const box = $('validation-result');
       box.style.display = 'block';
       box.innerHTML = '<div class="validate-loading">正在检查输入文件…</div>';
@@ -471,8 +497,8 @@
         r = await invoke('validate_input', { path });
       } catch (e) {
         logErr('输入预检', e);
-        box.innerHTML = '<div class="validate-errors">输入检查失败：' + e + '</div>';
-        return;
+        box.innerHTML = '<div class="validate-errors">输入检查失败：' + esc(e) + '</div>';
+        return false;
       }
 
       const parts = [];
@@ -500,14 +526,17 @@
       }
       if (r.errors && r.errors.length) {
         html += '<div class="validate-errors">' +
-          r.errors.map(e => '· ' + e).join('<br>') + '</div>';
+          r.errors.map(e => '· ' + esc(e)).join('<br>') + '</div>';
       }
       if (r.warnings && r.warnings.length) {
         // ⚠️ 不要再用 inline style 写死颜色：这里有现成的 .validate-warnings
+        // （这些文本来自引擎回显的 Excel 内容，必须转义 —— 见 esc 的说明）
         html += '<div class="validate-warnings">' +
-          r.warnings.map(w => '· ' + w).join('<br>') + '</div>';
+          r.warnings.map(w => '· ' + esc(w)).join('<br>') + '</div>';
       }
       box.innerHTML = html;
+      lastValidatedOk = !!r.valid;
+      return lastValidatedOk;
     }
 
     $('btn-pick-file').onclick = async () => {
@@ -589,7 +618,6 @@
       const reqSum = (r.warnings || []).find(w => w.indexOf('特殊要求汇总') === 0);
       const reqBad = reqSum && reqSum.indexOf('未生效') > 0;
       if (reqBad) {
-        const esc = s => String(s).replace(/[<>&]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]));
         const notes = (r.warnings || [])
           .filter(w => w.indexOf('特殊要求未生效') === 0 || w.indexOf('额外约束中有') === 0)
           .map(w => '<li>' + esc(w) + '</li>').join('');
@@ -617,15 +645,15 @@
             // 提取数值和标签
             const match = m.match(/(.+?)\s*([\d.]+(?:\s*(?:%|节|分|个|位|门))?)/);
             if (match) {
-              metricsHtml += `<span class="metric-tag"><span class="metric-label">${match[1]}</span><span class="metric-value">${match[2]}</span></span>`;
+              metricsHtml += `<span class="metric-tag"><span class="metric-label">${esc(match[1])}</span><span class="metric-value">${esc(match[2])}</span></span>`;
             } else {
-              metricsHtml += `<span class="metric-tag">${m}</span>`;
+              metricsHtml += `<span class="metric-tag">${esc(m)}</span>`;
             }
           });
           html += `<div class="plan-item" data-index="${p.index}">
             <div class="plan-item-header">
               <span class="plan-badge">方案${p.index}</span>
-              <span class="plan-name">${p.name}</span>
+              <span class="plan-name">${esc(p.name)}</span>
               <span class="plan-score">评分 ${p.score.toFixed(1)}</span>
               <span class="plan-expand">▾</span>
             </div>
@@ -694,13 +722,22 @@
         setStatus('error', '请先选择输出目录');
         return;
       }
-      const btn = $('btn-run');
-      btn.disabled = true;
       // 启动时不再自动预检（2026-10-09，见 refreshConfig），改在这里补一次：
       // 「把数据问题挡在几分钟的排课之前」这个初衷不变，只是时机从"打开程序"
-      // 挪到"真要排课"。同一个文件只查一次，显式选过文件的不会重复查。
-      if (inputPath !== lastValidatedPath) {
-        await validateSelectedFile(inputPath, true);
+      // 挪到"真要排课"。同一个文件只查一次（结论一起缓存），显式选过的不重复查。
+      //
+      // ⚠️ 2026-10-16 修复：以前**不看检查结论** —— 界面上明明写着"输入文件有问题，
+      //    请先修正再排课"，程序却照样排 3 分钟，最后丢一个难懂的错误。
+      //    现在预检不通过就直接拦在这里。
+      const btn = $('btn-run');
+      btn.disabled = true;
+      const ok = inputPath === lastValidatedPath
+        ? lastValidatedOk
+        : await validateSelectedFile(inputPath, true);
+      if (!ok) {
+        btn.disabled = false;
+        setStatus('error', '输入文件有问题，请按下面红字里的说明修正后再点「开始排课」');
+        return;
       }
       setBusy(true);
       $('btn-run-text').textContent = '排课中...';

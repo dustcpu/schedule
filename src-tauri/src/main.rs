@@ -1,3 +1,13 @@
+// ⚠️ DO NOT REMOVE —— Release 构建必须挂到 Windows 的 GUI 子系统。
+//
+// 不写这一行的后果：`--release` 出来的 exe 是**控制台程序**，双击安装版会先弹一个黑窗。
+// 为什么一直没人发现：开发时从「启动-开发.bat」的终端里 `cargo run`，控制台本来就在，
+// 天然把这个问题盖住了；只有"从资源管理器双击安装版"才暴露。
+// 也没有任何依赖会替我们设 —— 查过 tauri-build 2.6.3 与 tauri 2.9.1 的源码，两边零命中
+// （tauri-build 只输出 macOS 的 -rpath 和静态 vcruntime 的 /NODEFAULTLIB）。
+// 这一行正是 Tauri 官方模板标着 "DO NOT REMOVE!!" 的那一行。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -517,9 +527,14 @@ fn generate_task_id() -> String {
 // ==================== 引擎定位 ====================
 
 /// 找排课引擎：
-/// 1) 发布模式：resource_dir/engine/engine.exe（sidecar）
-/// 2) 开发模式：优先 src-tauri/resources/engine/engine.exe，
-///    然后 CARGO_MANIFEST_DIR/../engine/engine.py，最后 fallback mock_engine.py
+/// 1) 发布模式：resource_dir/resources/engine/engine.exe（sidecar）
+/// 2) 开发模式：优先 src-tauri/resources/engine/engine.exe，然后
+///    CARGO_MANIFEST_DIR/../engine/engine.py
+///
+/// ⚠️ 2026-10-16 起**不再 fallback 到 `mock_engine.py`**（已删除）：
+/// 那是个开发期占位引擎，排出来的是**假课表**。留成兜底意味着"装坏了也能点出结果"，
+/// 用户拿到一份看起来正常的课表却完全不对 —— 与本项目"绝不静默"的原则相反。
+/// 找不到引擎就应该干脆报错。
 fn build_engine_command(app: &tauri::AppHandle) -> Result<(String, Vec<String>), String> {
     // 发布模式 sidecar
     //
@@ -552,14 +567,10 @@ fn build_engine_command(app: &tauri::AppHandle) -> Result<(String, Vec<String>),
     }
     // 然后真引擎 engine.py
     let engine_script = Path::new(manifest_dir).join("../engine/engine.py");
-    let mock_script = Path::new(manifest_dir).join("../engine/mock_engine.py");
-
     let script = if engine_script.exists() {
         engine_script
-    } else if mock_script.exists() {
-        mock_script
     } else {
-        return Err("未找到排课引擎（engine.exe / engine.py / mock_engine.py）".to_string());
+        return Err("未找到排课引擎（engine.exe / engine.py）".to_string());
     };
 
     for py in ["python", "py"] {
@@ -619,10 +630,22 @@ fn open_path(path: String) -> Result<(), String> {
 /// 用系统默认浏览器打开一个网址（「检查更新」里点"前往下载"用）。
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
-    // 不用 explorer：它把 URL 当路径处理的边界情况比较多，`start` 更确定。
-    // CREATE_NO_WINDOW 是为了不闪一下黑框 —— 外壳是 GUI 程序，子进程会各自开控制台。
-    Command::new("cmd")
-        .args(["/c", "start", "", &url])
+    // ⚠️ 两道防线，缺一不可（2026-10-16 审计：这条链能把 Excel 里的一串字
+    //    变成任意命令执行）：
+    //
+    // ① **协议白名单**。即使前端被绕过（比如引擎报错文本里夹了脚本，
+    //    而某些拼接没转义），也只会打开 http/https，不会执行本地命令。
+    // ② **不再经 `cmd /c start`**。`cmd /c` 会重新解析整条命令行 —— url 里只要
+    //    出现 `&`，`start` 后面的部分就被当成新命令执行。改用 rundll32 直接调
+    //    URL 协议处理器：参数**不做命令行二次解析**，没有这个洞。
+    //    （不能用 explorer：它按路径处理 URL，边界情况多。）
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        app_log(&format!("拒绝打开非 http(s) 链接: {}", url));
+        return Err("只允许打开 http / https 链接".to_string());
+    }
+    Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", &url])
+        // CREATE_NO_WINDOW：外壳是 GUI 程序，子进程会各自开控制台，要挡掉
         .creation_flags(0x0800_0000)
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -791,6 +814,21 @@ fn show_main(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 隐藏设置窗（设置页「返回主面板」「重新查看教程」用）。
+///
+/// 为什么不用前端 `window.__TAURI__.window.getCurrentWindow().hide()`：
+/// 本项目**没有 `src-tauri/capabilities/` 目录**，core 插件的 window API 会被 ACL
+/// **静默拒绝** —— 表现就是点完按钮设置窗赖着不走，而控制台什么也不报
+/// （同类问题 2026-10-01 在事件 API 上已经踩过一次）。应用自己的命令不走 ACL，
+/// 所以这里补一个，与已有的 `open_settings` / `show_main` 对称。
+#[tauri::command]
+fn hide_settings(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("settings") {
+        w.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// 退出前把还在跑的引擎收掉。
 ///
 /// 不杀的话：用户"排课排到一半直接退出"，引擎会继续算满整整 3 分钟、白占一格 CPU，
@@ -803,15 +841,13 @@ fn kill_engine_if_running() {
         None => return,
     };
     app_log(&format!("退出: 终止仍在运行的引擎 PID={}", pid));
-    let _ = Command::new("taskkill")
-        .args(["/F", "/T", "/PID", &pid.to_string()])
-        .creation_flags(0x0800_0000)
-        .output();
+    kill_tree(pid);
     if let Ok(mut g) = running_pid_slot().lock() {
         *g = None;
     }
-    // 强杀留下的解包目录由外壳兜底（只清最近 15 分钟内、名字以 _MEI 开头的）
-    cleanup_mei_leftovers(SystemTime::now() - Duration::from_secs(15 * 60));
+    // 强杀留下的解包目录由外壳兜底：用排课前拍的快照判断"哪些是我们的"
+    // （不能按时间判断，那会误删别的 PyInstaller 程序正在用的目录）
+    cleanup_mei_current();
 }
 
 #[tauri::command]
@@ -911,62 +947,160 @@ fn running_pid_slot() -> &'static Mutex<Option<u32>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
-/// 本轮排课是否已被用户取消。run_scheduler 据此把结果报成"已取消"而不是"失败"。
-fn cancelled_flag() -> &'static AtomicBool {
-    static FLAG: AtomicBool = AtomicBool::new(false);
-    &FLAG
-}
-
-/// 取消正在进行的排课。返回 false 表示当前没有在跑的任务。
-#[tauri::command(async)]
-fn cancel_scheduler() -> Result<bool, String> {
-    let pid = match running_pid_slot().lock().ok().and_then(|g| *g) {
-        Some(p) => p,
-        None => return Ok(false),
-    };
-    cancelled_flag().store(true, Ordering::SeqCst);
-    app_log(&format!("用户取消排课：终止引擎进程树 PID={}", pid));
+/// 杀掉整棵进程树。
+///
+/// ⚠️ 为什么不能只用 `child.kill()`：引擎是 PyInstaller onefile，在 Windows 上是
+/// 「bootloader 父进程 + 真正跑 Python 的子进程」两个进程，`child.kill()` 只
+/// TerminateProcess 父进程，子进程会继续算到结束（2026-10-03 实测报告：
+/// 杀之前 engine.exe 有 2 个进程，`taskkill /F /T` 才两个都终止）。
+///
+/// 抽成一个函数是因为这个坑踩过两次：取消路径记得用 taskkill，**超时路径却写成了
+/// `child.kill()`**（2026-10-16 审计发现）—— 于是超时后会留下一个满核孤儿，
+/// 紧接着外壳还把它正在用的 _MEI 目录删了。
+fn kill_tree(pid: u32) {
     match Command::new("taskkill")
         .args(["/F", "/T", "/PID", &pid.to_string()])
         // 不挡控制台的话，点「取消排课」时会闪一下黑框
         .creation_flags(0x0800_0000)
         .output()
     {
-        Ok(o) => app_log(&format!("taskkill 已执行，退出码={:?}", o.status.code())),
+        Ok(o) => app_log(&format!("taskkill /T 已执行 PID={}, 退出码={:?}", pid, o.status.code())),
         Err(e) => app_log(&format!("taskkill 调用失败（由轮询循环兜底 kill）: {}", e)),
+    }
+}
+
+/// 本轮排课是否已被用户取消。run_scheduler 据此把结果报成"已取消"而不是"失败"。
+fn cancelled_flag() -> &'static AtomicBool {
+    static FLAG: AtomicBool = AtomicBool::new(false);
+    &FLAG
+}
+
+// ==================== 「有没有任务在跑」 ====================
+//
+// 一个标记兼两个用途（2026-10-16 审计一并提的两条）：
+//
+//   ① **后端互斥**：接口协议要求"一次只跑一个任务"，但以前只有前端 `btn.disabled`
+//      在挡；后端 `running_pid_slot` 又是**单槽** —— 第二次调用会直接覆盖 PID，
+//      于是第一次的「取消」会误杀第二次，进度也互相踩。
+//   ② **让"引擎还没起来就点取消"真的取消**：以前 `cancel_scheduler` 在 PID 为空时
+//      直接 `return Ok(false)` 且**不置取消位**，用户看着按钮变成"正在取消…"，
+//      任务却照跑 3 分钟。
+fn running_flag() -> &'static AtomicBool {
+    static FLAG: AtomicBool = AtomicBool::new(false);
+    &FLAG
+}
+
+/// 进入 `run_scheduler` 时抢占「进行中」，离开时（含任何提前 return / panic 展开）
+/// 自动复位。用 RAII 是因为函数中途有十几处 `return Err(...)` 和 `?`，
+/// 手工复位漏一个，程序就永久排不了课了。
+struct RunningGuard;
+
+impl RunningGuard {
+    /// 抢占成功 → Some；已有任务在跑 → None。
+    fn acquire() -> Option<Self> {
+        running_flag()
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()?;
+        Some(RunningGuard)
+    }
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        running_flag().store(false, Ordering::SeqCst);
+    }
+}
+
+/// 取消正在进行的排课。返回 false 表示当前没有在跑的任务。
+#[tauri::command(async)]
+fn cancel_scheduler() -> Result<bool, String> {
+    let pid = running_pid_slot().lock().ok().and_then(|g| *g);
+    if pid.is_none() && !running_flag().load(Ordering::SeqCst) {
+        return Ok(false);        // 确实没在跑
+    }
+    // ★ 先置取消位再杀：PID 还没登记时也要置位，run_scheduler 的轮询循环
+    //   会看到它、把已经起来的引擎杀掉（否则就是"假取消"）。
+    cancelled_flag().store(true, Ordering::SeqCst);
+    match pid {
+        Some(pid) => {
+            app_log(&format!("用户取消排课：终止引擎进程树 PID={}", pid));
+            kill_tree(pid);
+        }
+        None => app_log("用户取消排课：引擎尚未启动，已记下取消标记（起来后立刻终止）"),
     }
     Ok(true)
 }
 
+/// 「当前该清理哪些 _MEI」的快照槽（见 `mei_snapshot` 的说明）。
+fn mei_snapshot_slot() -> &'static Mutex<Option<std::collections::HashSet<String>>> {
+    static SLOT: OnceLock<Mutex<Option<std::collections::HashSet<String>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// 列出 %TEMP% 下现有的 `_MEI*` 目录名。
+fn mei_snapshot() -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("_MEI") {
+                set.insert(name);
+            }
+        }
+    }
+    set
+}
+
 /// 清理 PyInstaller onefile 留下的解包目录（被强杀时它自己来不及清）。
 ///
-/// 只删 %TEMP% 下**名字以 `_MEI` 开头、且修改时间不早于 `since`** 的目录：
-/// 时间窗是为了不误伤其它正在运行的 PyInstaller 程序；再加一个数量上限，
-/// 异常情况下宁可留一点也不乱删。
-fn cleanup_mei_leftovers(since: SystemTime) {
+/// ⚠️ 判据必须是「**本次运行之后新出现的**」，不能是「修改时间不晚于某个时刻」。
+/// 旧写法用时间窗（`mtime >= 排课开始时刻`），等于"凡是新鲜的都删"——
+/// **正在运行的其他 PyInstaller 程序的 _MEI 恰好是新鲜的，会被误删**，
+/// 而真正超过 15 分钟的历史残留反而永远清不掉（2026-10-16 审计）。
+/// 现在改成：排课前拍一张快照，跑完只删快照里没有的那些。
+fn cleanup_mei_leftovers(snapshot: &std::collections::HashSet<String>) {
     let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
         return;
     };
-    let mut removed = 0usize;
     for e in entries.flatten() {
-        if removed >= 5 {
-            break;
-        }
-        if !e.file_name().to_string_lossy().starts_with("_MEI") {
-            continue;
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.starts_with("_MEI") || snapshot.contains(&name) {
+            continue;              // 不是我们的（别人在跑的、或跑之前就在的）
         }
         let path = e.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let fresh = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .map(|t| t >= since)
-            .unwrap_or(false);
-        if fresh && fs::remove_dir_all(&path).is_ok() {
-            removed += 1;
+        if path.is_dir() && fs::remove_dir_all(&path).is_ok() {
             app_log(&format!("已清理引擎解包残留: {}", path.display()));
+        }
+    }
+}
+
+/// 用**当前快照**清理；快照缺失就什么都不做（宁可留着，也不乱删别人的）。
+fn cleanup_mei_current() {
+    let snap = mei_snapshot_slot().lock().ok().and_then(|g| g.clone());
+    match snap {
+        Some(s) => cleanup_mei_leftovers(&s),
+        None => app_log("没有 _MEI 快照，跳过解包残留清理（宁可不删）"),
+    }
+}
+
+/// 排课前拍快照并放进槽里；**离开作用域时自动清空**。
+/// 清空很重要：留着过期快照，下次程序退出时会拿它去删别的程序新解包的目录。
+struct MeiSnapshotGuard;
+
+impl MeiSnapshotGuard {
+    fn set() -> Self {
+        let snap = mei_snapshot();
+        if let Ok(mut g) = mei_snapshot_slot().lock() {
+            *g = Some(snap);
+        }
+        MeiSnapshotGuard
+    }
+}
+
+impl Drop for MeiSnapshotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = mei_snapshot_slot().lock() {
+            *g = None;
         }
     }
 }
@@ -1136,6 +1270,21 @@ fn run_scheduler(
     requirements: String,
     output_dir: String,
 ) -> Result<SchedulerResult, String> {
+    // ★ 入口第一件事：抢占「进行中」。放在最前面有两个好处 ——
+    //   ① 挡住重入（协议要求"一次只跑一个任务"，后端以前没有守卫）；
+    //   ② 从这一刻起用户点「取消」就能被 cancel_scheduler 看到（见下）。
+    //   守卫是 RAII 的：函数中途有十几处 return/?，漏一个就会永久排不了课。
+    let _guard = match RunningGuard::acquire() {
+        Some(g) => g,
+        None => {
+            return Err("已有排课任务正在进行中。请等它结束，或先点「取消排课」。".to_string())
+        }
+    };
+    // ⚠️ 清取消标记必须在这里、**不能**等到 spawn 之前再清：
+    //    以前是 spawn 前才清，于是"引擎启动前点取消"置上的标记会被清掉 → 假取消。
+    //    现在清在入口，之后任何时刻置的标记都有效（循环里会立刻看到并杀）。
+    cancelled_flag().store(false, Ordering::SeqCst);
+
     app_log(&format!("=== 开始排课 ==="));
     // 让前端立刻有东西可显示（用户 2026-10-01 反馈：等了几分钟一直停在初始文案）
     set_progress(Some(ProgressPayload {
@@ -1234,11 +1383,12 @@ fn run_scheduler(
     // `python engine.py` 时会闪黑框，统一挡掉。
     cmd.creation_flags(0x0800_0000);
 
-    // 本轮开始时清掉上一轮的取消标记；引擎起来后把 PID 登记出去，
-    // 前端点「取消排课」时 cancel_scheduler 才找得到它。
-    cancelled_flag().store(false, Ordering::SeqCst);
+    // 引擎起来后把 PID 登记出去，前端点「取消排课」时 cancel_scheduler 才找得到它。
+    // （取消标记已在函数入口清过，这里不再清 —— 那正是"假取消"的成因。）
     let start_time = Instant::now();
-    let started_sys = SystemTime::now();   // 清理 _MEI 残留时的时间基准
+    // 拍一张 %TEMP%\_MEI* 快照并占用槽位（离开函数时自动清空）：
+    // 跑完只清"这次新冒出来的"解包目录，不误伤别人
+    let _mei_guard = MeiSnapshotGuard::set();
     let mut child = cmd.spawn().map_err(|e| format!("启动排课引擎失败: {}", e))?;
     let pid = child.id();
     if let Ok(mut g) = running_pid_slot().lock() {
@@ -1293,13 +1443,18 @@ fn run_scheduler(
                 // 用户点了「取消排课」：cancel_scheduler 已经 taskkill 过整棵树，
                 // 这里再补一刀（taskkill 失败时兜底），然后按"取消"收尾。
                 if cancelled_flag().load(Ordering::SeqCst) {
-                    app_log("检测到取消请求，终止引擎");
+                    app_log("检测到取消请求，终止引擎进程树");
+                    kill_tree(pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
                 }
                 if Instant::now() >= deadline {
-                    app_log("引擎超时（10分钟），强制终止");
+                    // ⚠️ 这里以前只 `child.kill()` —— 只杀得掉 PyInstaller 的
+                    //    bootloader 父进程，真正跑 Python 的子进程会继续算到结束，
+                    //    留下一个满核孤儿（2026-10-16 审计）。必须杀整棵树。
+                    app_log("引擎超时（10分钟），强制终止进程树");
+                    kill_tree(pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     timed_out = true;
@@ -1353,7 +1508,7 @@ fn run_scheduler(
 
     if cancelled {
         // 用户主动取消：不算失败，也不必保留引擎日志（那是留给异常排查用的）。
-        cleanup_mei_leftovers(started_sys);
+        cleanup_mei_current();
         let _ = fs::remove_dir_all(&work_dir);
         return Ok(SchedulerResult {
             code: 2,
@@ -1367,7 +1522,7 @@ fn run_scheduler(
 
     if timed_out {
         // 超时同样是强杀，也会留下 _MEI 解包目录
-        cleanup_mei_leftovers(started_sys);
+        cleanup_mei_current();
         preserve_engine_log(&out_dir, &task_id);
         let _ = fs::remove_dir_all(&work_dir);
         return Ok(SchedulerResult {
@@ -1395,7 +1550,7 @@ fn run_scheduler(
             .unwrap_or("排课完成")
             .to_string();
         app_log(&format!("结果: code={}, message={}", code, message));
-        let warnings = raw
+        let mut warnings: Vec<String> = raw
             .get("warnings")
             .and_then(|v| v.as_array())
             .map(|arr| {
@@ -1424,6 +1579,7 @@ fn run_scheduler(
 
         let mut output_xlsx = None;
         let mut output_pdf = None;
+        let mut code = code;
         if code != 2 {
             let user_out = Path::new(&output_dir);
             let _ = fs::create_dir_all(user_out);
@@ -1434,10 +1590,28 @@ fn run_scheduler(
                 let src = out_dir.join(src_name);
                 if src.exists() {
                     let dst = user_out.join(src_name);
-                    if fs::copy(&src, &dst).is_ok() {
-                        *field = Some(dst.to_string_lossy().to_string());
+                    // ⚠️ 以前是 `if fs::copy(..).is_ok()` —— 失败被**静默吞掉**。
+                    //    最常见的触发场景：上一次的 result.xlsx 还开在 Excel/WPS 里，
+                    //    Windows 锁着文件 → 复制失败 → 外壳照样返回"排课完成"，
+                    //    结果卡片却少一块，用户完全看不到原因（2026-10-16 审计）。
+                    match fs::copy(&src, &dst) {
+                        Ok(_) => *field = Some(dst.to_string_lossy().to_string()),
+                        Err(e) => {
+                            app_log(&format!("复制 {} 到输出目录失败: {}", src_name, e));
+                            warnings.push(format!(
+                                "结果文件「{}」没能复制到输出目录（{}）。\
+                                 常见原因：这个文件正被 Excel / WPS 打开着。\
+                                 请关闭它之后重新点一次「开始排课」；\
+                                 本次的课表也仍留在程序临时目录里，没有丢。",
+                                src_name, e
+                            ));
+                        }
                     }
                 }
+            }
+            // 有警告就让 code 变成 1（与引擎自己的口径一致：0=完全成功，1=有警告）
+            if code == 0 && !warnings.is_empty() {
+                code = 1;
             }
         }
         SchedulerResult {
@@ -1608,6 +1782,7 @@ fn main() {
             open_path,
             open_settings,
             show_main,
+            hide_settings,
             quit_app,
             show_tutorial,
             download_template,
