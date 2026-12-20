@@ -39,8 +39,7 @@ def check_plan(problem, plan) -> list:
     errs = []
     # 走班科目由「走班格」承载：课时与任课都在走班表里核算，
     # 常规校验（H2/H25）跳过它们（2026-10-09）
-    _walk_subj = {tc.subject for tc in
-                  (getattr(problem, "teaching_classes", None) or [])}
+    # 只豁免实际参加走班的课程，不能按学科跳过其他班。
 
     # H1 每格唯一且不为空
     for ci in problem.classes:
@@ -51,7 +50,7 @@ def check_plan(problem, plan) -> list:
 
     # H2 周课时
     for c in problem.courses:
-        if c.subject in _walk_subj:
+        if c.is_walk:
             continue
         cnt = sum(1 for (cid, _d, _p), s in plan.grid.items()
                   if cid == c.class_id and s == c.subject)
@@ -83,7 +82,7 @@ def check_plan(problem, plan) -> list:
 
     # H25 教师任职资格：每门课恰好一位教师，且在候选集内、学科匹配
     for c in problem.courses:
-        if c.subject in NO_TEACHER_SUBJECTS or c.subject in _walk_subj:
+        if c.subject in NO_TEACHER_SUBJECTS or c.is_walk:
             continue
         if not (c.teacher_candidates or c.teacher_id):
             errs.append(f"H25 无候选教师: {c.class_id} {c.subject}")
@@ -108,7 +107,7 @@ def check_plan(problem, plan) -> list:
             # 本班若没有他任教的学科（未开课/周课时0），这条要求不适用，
             # 加载层已告警；这里跳过，避免把"不适用"误判成"没做到"。
             if not any(c.class_id == ci.id and c.subject == subj_of_t
-                       and c.subject not in NO_TEACHER_SUBJECTS
+                       and c.subject not in NO_TEACHER_SUBJECTS and not c.is_walk
                        for c in problem.courses):
                 continue
             if not any(assign.get((ci.id, c.subject)) == tid
@@ -133,7 +132,7 @@ def check_plan(problem, plan) -> list:
     # H5 连堂
     consec = cfg.consecutive
     for c in problem.courses:
-        if c.block_len <= 0:
+        if c.is_walk or c.block_len <= 1:
             continue
         day = consec.day_of(c.subject)
         if not day:
@@ -143,8 +142,35 @@ def check_plan(problem, plan) -> list:
         if len(idx) != expect:
             errs.append(f"H5 连堂节数: {c.class_id} {c.subject} 周{day} "
                         f"期望{expect} 实际{len(idx)}")
-        elif idx != list(range(idx[0], idx[0] + len(idx))):
-            errs.append(f"H5 连堂不连续: {c.class_id} {c.subject} 周{day} 位置{idx}")
+        else:
+            for i in range(0, len(idx), c.block_len):
+                block = idx[i:i + c.block_len]
+                if block != list(range(block[0], block[0] + c.block_len)) or (
+                        consec.allow_start_periods and block[0] not in consec.allow_start_periods):
+                    errs.append(f"H5 连堂位置不符: {c.class_id} {c.subject} 周{day} 位置{block}")
+
+    # 复核常规课的日上限、相邻节次及教师上午课时多数。
+    am_pm = defaultdict(lambda: [0, 0])
+    for c in problem.courses:
+        if c.is_walk or c.subject == "自习":
+            continue
+        teacher = assign.get((c.class_id, c.subject))
+        block_day = consec.day_of(c.subject) if c.block_len > 1 else None
+        for d in days:
+            idx = [per for per in periods if plan.grid.get((c.class_id, d, per)) == c.subject]
+            if teacher:
+                for per in idx:
+                    am_pm[teacher][int(per > cfg.schedule.morning_periods)] += 1
+            if d == block_day:
+                continue
+            rest = c.weekly - (c.block_len * max(1, consec.blocks_per_day) if block_day else 0)
+            count = NUM_DAYS - int(bool(block_day))
+            if len(idx) > max(1, (rest + count - 1) // count) or any(
+                    b == a + 1 for a, b in zip(idx, idx[1:])):
+                errs.append(f"H5/H36 同日排课不符: {c.class_id} {c.subject} 周{d}")
+    for tid, (am, pm) in am_pm.items():
+        if am <= pm:
+            errs.append(f"H35 教师 {tid} 上午课时未多于下午")
 
     # ---- 结构化额外约束（约束转换器 → schema v1）----
     # 复核结果课表确实满足这些约束（跑通 ≠ 正确；与 model.py 的口径一一对应）
@@ -245,7 +271,7 @@ def _resolve_cid(title, classes):
     base = title.split("　")[0].strip()
     for c in classes:
         nm = c.name or c.id
-        if title == nm or title.startswith(nm) or base == nm:
+        if title == nm or base == nm:
             return c.id
     return title
 
@@ -352,6 +378,8 @@ def verify_xlsx(in_dir, xlsx_path):
     print(f"方案 sheet: {sorted(grids)}")
 
     errs = []
+    if not grids:
+        errs.append("没有任何方案工作表")
     check_walk_sheets(xlsx_path, errs)
 
     # 1) 结构：sheet 名与 plans 对应
@@ -375,6 +403,8 @@ def verify_xlsx(in_dir, xlsx_path):
 
     for sheet in sorted(by_id):
         reg = by_id[sheet]
+        if sheet not in assigns:
+            errs.append(f"{sheet} 缺少对应任课表")
         meta = next((p for p in plans_meta if f"方案{p['index']}" == sheet), {})
         plan = Plan(index=meta.get("index", 0), name=meta.get("name", sheet),
                     score=meta.get("score", 0), note=meta.get("note", ""),

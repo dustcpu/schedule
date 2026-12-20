@@ -59,7 +59,8 @@ try:
     n_hit = 0
     for r in range(2, min(ws.max_row, 6) + 1):
         if ws.cell(r, 1).value:
-            ws.cell(r, 1).value = PAYLOAD      # 教师ID 换成载荷
+            # 保持 ID 唯一，否则重复 ID 会在构造预检统计前被拒绝。
+            ws.cell(r, 1).value = PAYLOAD if n_hit == 0 else PAYLOAD + str(n_hit)
             n_hit += 1
     ws2 = wb["班级"]
     for r in range(2, min(ws2.max_row, 4) + 1):
@@ -73,7 +74,7 @@ try:
     try:
         from validate_input import validate           # 与 engine --validate 同一实现
         res = validate(dst)
-        check(True, "预检正常返回（没崩）", "")
+        check(res.get("valid"), "预检正常返回且工作簿有效", "有效 ID 回显测试未通过预检")
         # ⚠️ 别拿整串去 json 里搜：载荷里的 `"` 在 JSON 里会变成 `\"`，搜不到是正常的。
         #    要看的是"这个值**作为数据**原样传到了前端"，所以比 stats 里的值 + 标签片段。
         stats = res.get("stats", {}) or {}
@@ -85,6 +86,14 @@ try:
               "载荷没进 teacher_ids —— 检查用例是否真的写进了 xlsx")
         check(tag in raw, "载荷标签片段也进了预检回显",
               "载荷标签片段没进预检回显")
+        # 同样的文本若作为重复 ID 触发错误，也必须走前端转义路径。
+        wb = load_workbook(dst)
+        wb["教师"].cell(3, 1).value = PAYLOAD
+        wb.save(dst)
+        wb.close()
+        duplicate = validate(dst)
+        check(not duplicate["valid"] and any(PAYLOAD in e and "重复" in e for e in duplicate["errors"]),
+              "重复编号进入错误回显，前端也需转义", "重复编号错误回显丢失")
     except ImportError as e:
         notes.append(f"跳过引擎实跑（缺依赖：{e}）")
         print(f"  · 跳过引擎实跑：{e}")

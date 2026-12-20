@@ -32,9 +32,9 @@ for _stream in (sys.stdout, sys.stderr):
 from scheduler import __version__ as ENGINE_VERSION
 from scheduler.data.load import load_problem, DataError
 from scheduler.data.validate import validate
+from scheduler.export import write_xlsx, write_pdf, write_status
 from scheduler.solver.model import build_model
 from scheduler.solver.solve import solve_plans
-from scheduler.export import write_xlsx, write_pdf, write_status
 
 
 # ==================== 日志 ====================
@@ -132,7 +132,10 @@ def _run_validate(argv) -> int:
     path = argv[0] if argv else ""
     try:
         from validate_input import validate
-        payload = validate(path)
+        options = {}
+        if "--options-stdin" in argv[1:]:
+            options = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        payload = validate(path, **options)
     except Exception as e:          # 预检出错不该让 exe 崩（--noconsole 会弹模态框卡住外壳）
         eerr(f"[engine] 输入预检失败 {type(e).__name__}: {e}")
         eerr(traceback.format_exc())
@@ -269,6 +272,7 @@ def main() -> int:
         _fail(out_dir, task_id, _crash(e, "写出结果文件"), warnings)
         return 0
 
+    warnings = list(dict.fromkeys(warnings))
     code = 1 if warnings else 0
     message = f"排课完成，共生成 {len(plans)} 套方案"
     write_status(os.path.join(out_dir, "status.json"), task_id, code, message,

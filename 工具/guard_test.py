@@ -23,13 +23,14 @@ sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="repla
 
 EXE = sys.argv[1]
 # 既能测打包好的 exe，也能直接测源码：传 .py 就用 python 跑它
-CMD = [r"D:\python\python.exe", EXE] if EXE.lower().endswith(".py") else [EXE]
+CMD = [sys.executable, EXE] if EXE.lower().endswith(".py") else [EXE]
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, ".."))          # 仓库根（本脚本已移入 工具/）   # 仓库根（脚本在 测试存档/…/复现脚本/）
 SRC_XLSX = os.path.join(REPO, "engine", "test_input_25_new", "input.xlsx")
 # 工作区放系统临时目录，别把测试产物写进仓库
-BASE = os.path.join(tempfile.gettempdir(), "paike_guard_work")
-os.makedirs(BASE, exist_ok=True)
+work = tempfile.TemporaryDirectory(prefix="paike_guard_")
+BASE = work.name
+failures = []
 
 HL = {
     "schedule": {"periods_per_day": 8, "period_minutes": 40, "morning_start": "08:00",
@@ -51,8 +52,6 @@ HL = {
 def make_work(name, kind):
     """kind: 'nodir' | 'empty' | 'brokenxlsx' | 'noplan'  → 返回 (in_dir, out_dir)"""
     w = os.path.join(BASE, name)
-    if os.path.exists(w):
-        shutil.rmtree(w)
     out = os.path.join(w, "output")
     os.makedirs(out)
     inp = os.path.join(w, "input")
@@ -93,6 +92,8 @@ def read_status(out):
 def show(tag, wall, rc, st, extra=""):
     print("=" * 74)
     print(f"[{tag}]  耗时={wall:.1f}s  退出码={rc}")
+    if rc != 0 or not st or st.get("code") != 2 or st.get("plans"):
+        failures.append(tag)
     if st is None:
         print("  ✘ 没有生成 status.json")
     else:
@@ -134,8 +135,13 @@ try:
     show("4_管道提前关闭", wall, rc, st,
          "✔ 进程正常退出（没有弹模态框卡住）" if rc == 0 else "⚠️ 退出码非 0")
 except subprocess.TimeoutExpired:
+    failures.append("pipe")
     child.kill()
+    child.wait()
     print("=" * 74)
     print(f"[4_管道提前关闭]  ✘ 进程 300 秒仍未退出 —— 说明又弹模态框了")
 print("=" * 74)
+work.cleanup()
+if failures:
+    raise SystemExit(f"未通过：{failures}")
 print("全部完成")

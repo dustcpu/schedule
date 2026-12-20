@@ -131,6 +131,7 @@ class ConsecutiveRule:
     allow_start_periods: List[int] = field(default_factory=lambda: [1, 4])
     # 仅语数英允许连堂（其他学科即使填了连堂节数也强制为0，且禁止相邻排课）
     only_core_subjects: bool = True
+    extra_days: Dict[str, int] = field(default_factory=dict)
 
     def day_of(self, subject: str) -> Optional[int]:
         """返回该学科的连堂日（1-based），非连堂学科返回 None。"""
@@ -138,7 +139,7 @@ class ConsecutiveRule:
             "数学": self.math_day,
             "语文": self.chinese_day,
             "英语": self.english_day,
-        }.get(subject)
+        }.get(subject, self.extra_days.get(subject))
 
 
 DEFAULT_FIXED_CLASSES: List[FixedClass] = [
@@ -150,8 +151,10 @@ DEFAULT_FIXED_CLASSES: List[FixedClass] = [
 
 def fixed_classes_from_list(items: List[Dict[str, Any]],
                             base: List[FixedClass]) -> List[FixedClass]:
-    if not items:
+    if items is None:
         return list(base)
+    if items == []:
+        return []
     out: List[FixedClass] = []
     for it in items:
         if not isinstance(it, dict):
@@ -191,6 +194,8 @@ def consecutive_from_dict(d: Dict[str, Any], base: ConsecutiveRule) -> Consecuti
         c.only_core_subjects = bool(d["only_core_subjects"])
     if isinstance(d.get("subjects"), list):
         c.subjects = [str(x).strip() for x in d["subjects"] if str(x).strip()]
+    if isinstance(d.get("allow_start_periods"), list):
+        c.allow_start_periods = sorted({int(x) for x in d["allow_start_periods"]})
     return c
 
 
@@ -208,7 +213,7 @@ class SoftWeights:
     arts_afternoon: int = 1       # 文档 S16 术科排下午：惩罚排在上午的术科
     no_stack: int = 1             # 文档 S12 同科不堆叠：同班同科同天 >2 节计罚
     teacher_week_balance: int = 1  # 新增 S18 教师周课时极差均衡（量纲是节数，勿给大值）
-    # 教师带相邻班（2026-10-11，Irene 反馈）：一位老师所带的几个班，班号越接近越好。
+    # 教师带相邻班（2026-10-11，教务 反馈）：一位老师所带的几个班，班号越接近越好。
     # 量纲是"多跨出去几个班号"（相邻两班 = 0）。**不要给太小**：实测权重 2 只能做到
     # 一半的老师带相邻班、12 能到 ~80%，而评分并没有因此下降（教师↔班级的选择
     # 与课表质量基本解耦）。用户口径："大部分连着就行，不必清零"。
@@ -234,7 +239,8 @@ class SolverConfig:
     num_plans: int = 3              # 目标方案数（协议要求 3-8，默认3减少等待时间）
     min_plans: int = 3
     max_plans: int = 8
-    workers: int = 8
+    workers: int = 4
+    fast_mode: bool = True     # 优先试用负载均衡的任课方案，失败自动恢复联合搜索
     self_study_fill: bool = True    # 未指定自习课时时，自动用剩余格子补自习
     # ---- 教师分配相关（P0：教师成为 CP-SAT 决策变量）----
     teacher_decision: bool = True   # False = 完整退回预分配（候选强制为 1 人）
@@ -348,7 +354,7 @@ def load_from_hard_limits(hl: Dict[str, Any]) -> Config:
     if not isinstance(hl, dict):
         return base
     base.schedule = ScheduleRule.from_dict(hl.get("schedule", {}), ScheduleRule())
-    base.fixed_classes = fixed_classes_from_list(hl.get("fixed_classes", []),
+    base.fixed_classes = fixed_classes_from_list(hl.get("fixed_classes"),
                                                  DEFAULT_FIXED_CLASSES)
     base.consecutive = consecutive_from_dict(hl.get("consecutive", {}), ConsecutiveRule())
     base.soft = SoftWeights.from_dict(hl.get("soft_weights", {}), SoftWeights())

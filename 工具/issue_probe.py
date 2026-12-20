@@ -62,9 +62,8 @@ for raw in ["信息课", "信息", "计算机", "信息技术", "心理健康", 
 print()
 print("=" * 74)
 print("【问题1】课时标准里加一门「信息课」（周课时 1），跑一遍引擎")
-BASE = os.path.join(tempfile.gettempdir(), "paike_issue_probe")
-if os.path.exists(BASE):
-    shutil.rmtree(BASE)
+work = tempfile.TemporaryDirectory(prefix="paike_issue_")
+BASE = work.name
 inp, out = os.path.join(BASE, "input"), os.path.join(BASE, "output")
 os.makedirs(inp)
 os.makedirs(out)

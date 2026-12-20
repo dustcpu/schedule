@@ -20,15 +20,15 @@
         <details class="info-fold">
           <summary>输入文件要求<span class="fold-hint">（点开看格式说明）</span></summary>
           <div class="info-content">
-            <p>请上传一个 <strong>.xlsx</strong> 文件，里面要有下面这几张表（<strong>前三张必填</strong>）：</p>
+            <p>请选择本机的 <strong>.xlsx 或 .xlsm</strong> 文件，里面要有下面这几张表（<strong>前三张必填</strong>）：</p>
             <ul>
               <li><strong>教师</strong>（必填）：教师ID、教师姓名、任教学科、职务（只需填语数英、物化生政史地等参与排课的教师，体育/艺术无需填写）</li>
               <li><strong>班级</strong>（必填）：班级ID、班级名称、年级、班主任、选科（如物化生、政史地）</li>
               <li><strong>课时标准</strong>（必填）：学科、选考周课时、非选考周课时、连堂节数、连堂日</li>
               <li><strong>任课安排</strong>（可选）：想预先指定谁教哪个班就填；<strong>不填也可以</strong>，程序会自己分配教师</li>
-              <li><strong>走班时间</strong> + <strong>走班教学班</strong>（<strong>只有搞走班的学校才需要</strong>）：哪些班参与走班、每个教学班由哪些班的学生组成。<strong>不需要走班请把这两张表整个删掉</strong>，留着示例数据可能被当成真的。</li>
+              <li><strong>走班时间</strong> + <strong>走班教学班</strong>（<strong>只有搞走班的学校才需要</strong>）：哪些班参与走班、每个教学班由哪些班的学生组成。<strong>不需要走班请将这两张表留空或删除</strong>，留着示例数据可能被当成真的。</li>
             </ul>
-            <p class="info-note">系统根据班级选科 + 课时标准自动生成每门课的周课时，并由排课引擎在排课的同时决定各班各科的任课教师。如需特殊指定（如某某老师教某个班），可在下方「特殊要求」中输入。体育活动为每天附加一节，不参与排课。<br>走班是可选功能：模板里附了「走班时间」「走班教学班」两张表，学校要搞走班就照格式填，不搞就删掉——删掉后程序行为与以前完全一致。</p>
+            <p class="info-note">系统根据班级选科 + 课时标准自动生成每门课的周课时，并由排课引擎在排课的同时决定各班各科的任课教师。如需特殊指定（如某某老师教某个班），可在下方「特殊要求」中输入。体育活动为每天附加一节，不参与排课。<br>走班是可选功能：模板里附了「走班时间」「走班教学班」两张表，学校要搞走班就照格式填，不使用时可留空。</p>
           </div>
         </details>
         <button id="btn-download-template" class="ghost-btn">下载输入模板</button>
@@ -46,7 +46,7 @@
     </section>
 
     <section class="card">
-      <div class="step">② 特殊要求（可选）</div>
+      <div class="step">② 特殊要求（可选，仅本次使用）</div>
       <textarea id="requirements" placeholder="当前支持「指定某位老师教某个班的某个学科」，每行一条，格式：&#10;· 教师ID教班级ID学科（例如 T30教C05英语）&#10;· 行首加不加编号 1. 2. 都能识别&#10;选好输入文件后，下方「书写规范」会用你表里真实的教师ID举例"></textarea>
       <details class="spec-help">
         <summary>书写规范（点开看：支持哪些写法、哪些目前做不到）</summary>
@@ -64,11 +64,10 @@
                 不要自己补成 <code>T030</code>（补零的写法也能认，但以表里为准最稳）</li>
           </ul>
 
-          <p class="spec-title">写法二：其它要求，让 AI 转成下面这种格式（推荐）</p>
+          <p class="spec-title">写法二：其他要求，填写 JSON</p>
           <p class="spec-alert">⚠️ 直接写中文句子（如「张老师周二没空」「T48不想周五上课」）
              <b>不会生效</b> —— 程序只认「教师指定」和下面这种 JSON 两种写法。
-             不方便手写 JSON 时，用下面「不会写？用 AI 帮你转」那段：软件会生成一份
-             <b>姓名已经换成编号</b>的一段话，复制给任意 AI，把返回的 JSON 粘回来即可。</p>
+             也可在本机使用下方的提示词工具。不要向外部服务提供真实信息。</p>
           <p>下面这种 JSON 可以直接整段粘进上面的输入框（<b>只粘 <code>{ … }</code> 那一段，
              或连开头结尾的 <code>```json</code> / <code>```</code> 一起粘，都可以</b>），能精确表达 5 类要求：
              老师某天或某节没空、老师不想某天上连堂、某班某天或某节不排课（该格排自习）、
@@ -90,9 +89,7 @@
             <li><b>有行政职务的老师要避开会议</b> —— 把要开会的那几节写进 <code>periods</code> 就行。
                 例如「周三第 7、8 节开行政会」，写成
                 <code>{"type":"teacher_unavailable","teacher":"T30","days":[3],"periods":[7,8]}</code>；
-                整个半天或整天没空就省掉 <code>periods</code>（只写 <code>days</code>）</li>
-            <li>不想手写 JSON？用下面「不会写？用 AI 帮你转」——它会生成一段
-                <b>姓名自动换成编号</b>的提示词，复制给任意 AI 即可</li>
+                半天请列出该半天全部节次，整天没空才省掉 <code>periods</code>（只写 <code>days</code>）</li>
             <li>写错的那条会被单独跳过并说明原因，不影响其它条目</li>
           </ul>
 
@@ -117,11 +114,9 @@
       <details class="ai-help">
         <summary>不会写？让 AI 帮你转成程序认识的格式</summary>
         <div class="ai-body">
-          <p>三步：</p>
           <ol>
-            <li>点「生成提示词」——软件会把你写的要求里<b>教师姓名 / 班级名自动换成编号</b>
-                （不泄露姓名），并附上你表里的教师、班级清单；</li>
-            <li>在下面的框里<b>全选复制</b>，发给任意 AI（优先使用 DeepSeek；若不想联网或担心数据泄露，请手动关闭 DeepSeek 内的「智能搜索」和「数据用于优化体验」按钮）；</li>
+            <li>先选好输入表，再填写要求。生成提示词时只替换能匹配的姓名和班级名，不附名册。</li>
+            <li><b>复制前请逐行核对。</b>自由文本可能含未识别的姓名、联系方式或学校信息。涉及真实信息请仅使用离线工具。</li>
             <li>把 AI 返回的内容<b>整段粘回上面的输入框</b>（有没有 <code>```json</code>
                 那几行都行，软件两种都认），再点「开始排课」。</li>
           </ol>
@@ -153,11 +148,8 @@
          之前放在按钮下面，容易被漏看。 -->
     <div id="status" class="status ready">就绪</div>
 
-    <!-- 失败时的出口：去看引擎日志。
-         外壳会把 <任务ID>.engine.log 留在日志目录，以前没有入口，
-         用户只能看着一句"排课失败"，连"卡在哪一步"都无从判断。 -->
     <div id="log-hint" class="log-hint hidden">
-      失败详情已记入日志，<button id="btn-open-logs" class="link-btn">打开日志文件夹</button>
+      日志仅记录运行阶段和耗时，<button id="btn-open-logs" class="link-btn">打开日志文件夹</button>
     </div>
 
     <!-- 排课进度条（2026-10-01）：前端轮询外壳的 get_progress 命令驱动。
@@ -240,7 +232,7 @@
     // 免得跑到一半把条件改了，界面显示的和这次实际用的对不上。
     function setBusy(busy) {
       ['btn-pick-file', 'btn-pick-dir', 'btn-settings',
-       'btn-download-template', 'btn-edit-limits'].forEach(id => {
+       'btn-download-template', 'btn-edit-limits', 'requirements', 'btn-gen-prompt'].forEach(id => {
         const el = $(id);
         if (el) el.disabled = busy;
       });
@@ -294,8 +286,8 @@
       const c = specSamples.classes || [];
       const box = $('spec-ids');
       if (t.length && c.length) {
-        $('spec-example').textContent = t[0] + '教' + c[0] + '英语';
-        $('spec-example2').textContent = t[0] + '=' + c[0] + '英语';
+        $('spec-example').textContent = t[0] + '教' + c[0] + specSamples.subject;
+        $('spec-example2').textContent = t[0] + '=' + c[0] + specSamples.subject;
         // 这些 ID 来自 input.xlsx，必须转义后再拼（见 esc 的说明）
         box.innerHTML = '你这份表里的写法是 —— 教师ID：<code>' +
           t.map(esc).join('</code>、<code>') +
@@ -303,18 +295,15 @@
           '</code>。照抄这个格式即可。';
         box.classList.add('spec-ids-ok');
       } else {
+        $('spec-example').textContent = 'T30教C05英语';
+        $('spec-example2').textContent = 'T30=C05英语';
         box.textContent = '选好输入文件后，这里会用你表里真实的教师ID、班级ID举例。';
         box.classList.remove('spec-ids-ok');
       }
     }
 
-    // ---- 「用 AI 转」：生成脱敏提示词（2026-10-04）----
-    // 方向调整（用户拍板）：主路径改为「用外部 AI 把中文转成 JSON，软件只负责校验与生效」，
-    // 离线词典降级为兜底。软件本地只做两件能做的事：
-    //   ① 把要求里的教师姓名 / 班级名**先替换成编号**（脱敏 —— 姓名属校方数据，不能外发）；
-    //   ② 附上教师 / 班级清单，套进固定提示词。
-    // 软件自身**不联网、不调用任何模型**："发给 AI" 这一步由用户手动完成。
-    const AI_PROMPT_TEMPLATE = `你是一名高中排课约束解析助手。下面是教务写的排课要求（姓名已替换为编号）。
+    // 名册只在页面内用于匹配。提示词只包含处理过的要求和固定说明。
+    const AI_PROMPT_TEMPLATE = `你是一名高中排课约束解析助手。下面是教务写的排课要求（使用教师和班级编号）。
 请把每一条转换成结构化约束，只输出一个 JSON 对象，不要任何解释、不要 markdown 代码块。
 
 输出格式（version 固定为 1）：
@@ -336,79 +325,60 @@
 
 严格规则：
 - days 用 1-5 表示周一到周五；节次 1-8（上午 1-5、下午 6-8）。
-- teacher 必须来自下面的教师清单，class 必须来自班级清单。
+- teacher 和 class 只能使用要求中出现的编号，保留前导零。
 - 认不出、没把握、或不属于这 5 类的要求，一律原句放进 "unrecognized"，绝对不要编造字段或类型。
 - 一句话可能拆成多条（如「周一和周三」拆两条）。
-
-教师清单（编号 TAB 姓名）：
-{TEACHERS}
-
-班级清单（编号 TAB 名称）：
-{CLASSES}
 
 待解析的要求：
 {LINES}`;
 
-    // 用表里的姓名把中文要求里的姓名换成编号。
-    // ⚠️ 先替换**较长**的串（班级名通常比教师名长），否则短串先命中会把长串切坏。
-    function desensitize(text) {
-      const pairs = [
-        ...Object.entries(specSamples.classMap || {}),
-        ...Object.entries(specSamples.teacherMap || {})
-      ].filter(([n, id]) => n && n !== id).sort((a, b) => b[0].length - a[0].length);
+    function clearPrompt() {
+      $('ai-prompt').value = '';
+      $('btn-sel-prompt').disabled = true;
+      $('ai-note').textContent = '';
+    }
+
+    function desensitize(text, samples) {
+      if ((samples.ambiguous || []).some(n => text.includes(n))) return null;
+      const pairs = [...Object.entries(samples.classMap || {}), ...Object.entries(samples.teacherMap || {})]
+        .filter(([name]) => name && text.includes(name)).sort((a, b) => b[0].length - a[0].length);
       let out = text;
-      let hit = 0;
       for (const [name, id] of pairs) {
-        if (out.indexOf(name) >= 0) {
-          out = out.split(name).join(id);
-          hit++;
-        }
+        if (!out.includes(name)) continue;
+        if (!/^[TC]\d{1,6}$/i.test(id)) return null;
+        out = out.split(name).join(id);
       }
-      return { text: out, hit };
+      if (pairs.some(([name, id]) => name !== id && out.includes(name))) return null;
+      if (/\d{7}|@/.test(out)) return null;
+      return out;
     }
 
     $('btn-gen-prompt').onclick = async () => {
+      clearPrompt();
       const note = $('ai-note');
       const raw = $('requirements').value.trim();
-      if (!raw) {
-        note.textContent = '请先在上面的输入框里写下要求（一行一条）。';
+      if (!raw || !inputPath) {
+        note.textContent = '请先选择有效的输入文件并填写要求。';
         return;
       }
-      let tMap = specSamples.teacherMap || {};
-      let cMap = specSamples.classMap || {};
-      if (!Object.keys(tMap).length && !Object.keys(cMap).length) {
-        // 名册来自预检结果，而启动时不再自动预检（见 refreshConfig），
-        // 所以这里按需补一次 —— 没有名册就做不了脱敏。
-        if (!inputPath) {
-          note.textContent = '还没拿到你表里的教师/班级清单 —— 请先在「① 选要排课的 Excel 文件」里选好输入文件。';
-          return;
-        }
-        note.textContent = '正在读取你表里的教师/班级名册…';
-        await validateSelectedFile(inputPath, true);
-        tMap = specSamples.teacherMap || {};
-        cMap = specSamples.classMap || {};
-        if (!Object.keys(tMap).length && !Object.keys(cMap).length) {
-          note.textContent = '没能从输入文件里读出名册，请确认文件可用后重试。';
-          return;
-        }
+      const selected = inputPath;
+      if (!await validateSelectedFile(selected) || selected !== inputPath ||
+          raw !== $('requirements').value.trim()) {
+        note.textContent = '请检查输入文件及要求，确认无误后重新生成。';
+        return;
       }
-      const d = desensitize(raw);
-      const fmt = m => Object.entries(m).map(([n, id]) => id + '\t' + n).join('\n');
-      const lines = d.text.split('\n').map(s => s.trim()).filter(Boolean)
+      const clean = desensitize(raw, specSamples);
+      if (!clean) {
+        note.textContent = '内容中有重名、非常规编号或疑似个人信息。请改用 T001、C01 这类编号，并去掉个人信息。';
+        return;
+      }
+      const lines = clean.split('\n').map(s => s.trim()).filter(Boolean)
         .map((s, i) => (i + 1) + '. ' + s).join('\n');
-
-      $('ai-prompt').value = AI_PROMPT_TEMPLATE
-        .replace('{TEACHERS}', fmt(tMap))
-        .replace('{CLASSES}', fmt(cMap))
-        .replace('{LINES}', lines);
+      $('ai-prompt').value = AI_PROMPT_TEMPLATE.replace('{LINES}', () => lines);
       $('btn-sel-prompt').disabled = false;
-      note.textContent = d.hit > 0
-        ? '已把 ' + d.hit + ' 处姓名/班级名替换成编号（真实姓名不会外发）。'
-        : '没检测到需要脱敏的姓名（你写的已经是编号，或姓名与表里不一致）。';
+      note.textContent = '已在本机生成，不附名册。请核对未识别的姓名、地点及其他个人信息。';
     };
 
-    // 只做「全选」，不碰剪贴板 —— Tauri webview 里 navigator.clipboard 可能因安全
-    // 上下文被拒；而且这种「明文展示 + 自己选中复制」的方式便于查看和调试。
     $('btn-sel-prompt').onclick = () => {
       const t = $('ai-prompt');
       t.focus();
@@ -418,28 +388,30 @@
     let inputPath = null;
     let outputDir = null;
     let currentConfig = null;
-    // 已经检查过的文件路径 + 那次检查的结论。预检要起一次引擎（105MB onefile，
-    // 解包几秒），而 refreshConfig 每次回主面板都会跑一次（开一次设置回来就跑一次），
-    // 同一个文件没必要反复查。用户显式重选文件时传 force=true 强制重查。
-    // ⚠️ 必须把**结论**一起缓存（2026-10-16）：以前只缓存 path，于是"同一个文件
-    //    第二次点开始排课"时预检被跳过、也没人知道它到底合不合格。
-    let lastValidatedPath = null;
+    // 仅在当前窗口复用预检。文件、要求或硬限制变化后，旧结论失效。
+    let lastValidationKey = null;
     let lastValidatedOk = false;
+    let validationSerial = 0;
+    let pendingCheck = null;
+    function invalidateCheck() {
+      validationSerial++;
+      lastValidationKey = null;
+      pendingCheck = null;
+      lastValidatedOk = false;
+      specSamples = {};
+      renderSpecSamples();
+      clearPrompt();
+      $('validation-result').style.display = 'none';
+    }
 
-    // 特殊要求自动保存到 localStorage，下次打开自动恢复
-    // ⚠️ $ 必须已在上面声明：此前 $ 声明在本段之后，这里取 $ 会抛 ReferenceError，
-    //    又被下面的 try/catch 静默吞掉，导致「下次打开自动恢复」一直没生效。
-    try {
-      const saved = localStorage.getItem('paike_requirements');
-      if (saved) $('requirements').value = saved;
-    } catch (e) {}
-
-    // 一周 7 天：设置页的「连堂日」下拉能选到周六/周日（虽然引擎只排周一到周五），
-    // 天数组短了会把 undefined 拼进提示语里（2026-10-16 审计）。
     const DAY_NAMES = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 
     async function refreshConfig() {
-      currentConfig = await invoke('get_config');
+      const cfg = await invoke('get_config');
+      if (currentConfig && JSON.stringify(currentConfig.hard_limits) !== JSON.stringify(cfg.hard_limits)) {
+        invalidateCheck();
+      }
+      currentConfig = cfg;
       if (currentConfig.default_output_dir) {
         outputDir = currentConfig.default_output_dir;
         $('dir-name').textContent = outputDir;
@@ -458,44 +430,54 @@
       const dayName = d => DAY_NAMES[d] || '—';
       const text = `当前生效：${s.periods_per_day}节/天，上午${s.morning_start}-${s.morning_end}，下午${s.afternoon_start}-${s.afternoon_end}；连堂：${dayName(c.math_day)}数学、${dayName(c.chinese_day)}语文、${dayName(c.english_day)}英语`
         + (home ? '；班主任教自己班：开' : '');
-      $('hl-text').textContent = text;
+      const solver = hl.solver || {};
+      $('hl-text').textContent = text + ' · ' + (solver.fast_mode === false ? '联合求解' : '快速排课')
+        + ' · ' + (solver.num_plans || 3) + ' 套 · 最多 ' + (solver.workers || 4) + ' 线程';
     }
 
     $('btn-edit-limits').onclick = async () => {
       await invoke('open_settings');
-      setTimeout(refreshConfig, 500);
+
     };
 
-    async function showFileSize(path) {
-      const info = await invoke('get_file_info', { path });
-      const el = $('file-size');
-      if (info.exists) {
-        el.textContent = '文件大小：' + info.size_human;
-        el.classList.add('ok');
-      } else {
-        el.textContent = '';
-        el.classList.remove('ok');
+    window.addEventListener('focus', () => refreshConfig().catch(e => logErr('读取设置', e)));
+
+    async function validateSelectedFile(path, force = false) {
+      const start = validationSerial;
+      const requirements = $('requirements').value;
+      try {
+        await refreshConfig();
+        if (path !== inputPath || requirements !== $('requirements').value) return false;
+        const info = await invoke('get_file_info', { path });
+        if (path !== inputPath || requirements !== $('requirements').value) return false;
+        const key = JSON.stringify([path, info.size_bytes, info.modified_ts, currentConfig.hard_limits, requirements]);
+        if (!force && pendingCheck && pendingCheck.key === key) return pendingCheck.promise;
+        if (!force && info.exists && key === lastValidationKey && lastValidatedOk) return true;
+        invalidateCheck();
+        $('file-size').textContent = info.exists ? '文件大小：' + info.size_human : '';
+        const serial = validationSerial;
+        const promise = runValidation(path, requirements, serial, key);
+        pendingCheck = { key, promise };
+        try { return await promise; }
+        finally { if (pendingCheck?.promise === promise) pendingCheck = null; }
+      } catch (e) {
+        if (inputPath === path && start === validationSerial) invalidateCheck();
+        setStatus('error', '无法检查输入文件，请重新选择。');
+        return false;
       }
     }
 
-    // 输入文件预检。
-    // 说明：validate_input 命令早就注册好了，CSS 也备好了 .validate-ok / .validate-errors
-    // 等样式，但前端一直没调用，这一块从来没显示过内容——
-    // 用户只有点了「开始排课」、等上几分钟，才知道数据有问题。
-    // 这里把它接上：选完文件立刻检查，把问题挡在排课之前。
-    async function validateSelectedFile(path, force) {
-      // 返回 true = 这个文件能用来排课。调用方（btn-run）据此决定放不放行。
-      if (!force && path === lastValidatedPath) return lastValidatedOk;
-      lastValidatedPath = path;
-      lastValidatedOk = false;
+    async function runValidation(path, requirements, serial, key) {
       const box = $('validation-result');
       box.style.display = 'block';
       box.innerHTML = '<div class="validate-loading">正在检查输入文件…</div>';
 
       let r;
       try {
-        r = await invoke('validate_input', { path });
+        r = await invoke('validate_input', { path, requirements });
+        if (serial !== validationSerial || inputPath !== path) return false;
       } catch (e) {
+        if (serial !== validationSerial) return false;
         logErr('输入预检', e);
         box.innerHTML = '<div class="validate-errors">输入检查失败：' + esc(e) + '</div>';
         return false;
@@ -506,6 +488,8 @@
       // 「书写规范」用真实 ID 举例（见 renderSpecSamples）
       specSamples.teachers = st.teacher_ids || [];
       specSamples.classes = st.class_ids || [];
+      specSamples.subject = st.example_subject || '';
+      specSamples.ambiguous = st.ambiguous_names || [];
       specSamples.teacherMap = st.teacher_map || {};
       specSamples.classMap = st.class_map || {};
       renderSpecSamples();
@@ -535,6 +519,7 @@
           r.warnings.map(w => '· ' + esc(w)).join('<br>') + '</div>';
       }
       box.innerHTML = html;
+      lastValidationKey = key;
       lastValidatedOk = !!r.valid;
       return lastValidatedOk;
     }
@@ -542,10 +527,15 @@
     $('btn-pick-file').onclick = async () => {
       const p = await invoke('pick_input_file');
       if (p) {
+        invalidateCheck();
+        $('result-area').classList.add('hidden');
+        $('log-hint').classList.add('hidden');
+        setStatus('ready', '正在读取所选文件…');
         inputPath = p;
         $('file-name').textContent = p;
-        await showFileSize(p);
-        await validateSelectedFile(p, true);   // 显式重选 → 强制重查
+        const valid = await validateSelectedFile(p, true);
+        if (p === inputPath) setStatus(valid ? 'ready' : 'warn',
+          valid ? '输入检查通过，可以开始排课。' : '请核对输入文件或排课设置。');
       }
     };
 
@@ -560,7 +550,7 @@
         $('dir-name').textContent = p;
         try {
           await invoke('set_config', {
-            config: { ...currentConfig, default_output_dir: outputDir }
+            config: { ...await invoke('get_config'), default_output_dir: outputDir }
           });
         } catch (e) {
           // 保存失败要说出来：不然用户以为目录记住了，下次打开又变回去
@@ -573,7 +563,7 @@
     $('btn-settings').onclick = async () => {
       await invoke('open_settings');
       // 设置窗口关闭后刷新硬限制摘要
-      setTimeout(refreshConfig, 500);
+
     };
 
     function setStatus(cls, text, warnings) {
@@ -594,7 +584,7 @@
 
     function formatTime(ts) {
       if (!ts) return '';
-      const d = new Date(ts * 1000);
+      const d = new Date(ts / 1000);
       const pad = n => String(n).padStart(2, '0');
       return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
     }
@@ -687,7 +677,7 @@
         card.innerHTML = `
           <div class="file-icon">${f.icon}</div>
           <div class="file-info">
-            <div class="file-name">${f.name}</div>
+            <div class="file-name">${esc(f.path.split(/[\\/]/).pop())}</div>
             <div class="file-desc">${f.desc}</div>
             <div class="file-meta">
               <span>${info.size_human}</span>
@@ -722,31 +712,23 @@
         setStatus('error', '请先选择输出目录');
         return;
       }
-      // 启动时不再自动预检（2026-10-09，见 refreshConfig），改在这里补一次：
-      // 「把数据问题挡在几分钟的排课之前」这个初衷不变，只是时机从"打开程序"
-      // 挪到"真要排课"。同一个文件只查一次（结论一起缓存），显式选过的不重复查。
-      //
-      // ⚠️ 2026-10-16 修复：以前**不看检查结论** —— 界面上明明写着"输入文件有问题，
-      //    请先修正再排课"，程序却照样排 3 分钟，最后丢一个难懂的错误。
-      //    现在预检不通过就直接拦在这里。
       const btn = $('btn-run');
       btn.disabled = true;
-      const ok = inputPath === lastValidatedPath
-        ? lastValidatedOk
-        : await validateSelectedFile(inputPath, true);
+      setBusy(true);
+      const ok = await validateSelectedFile(inputPath);
       if (!ok) {
+        setBusy(false);
         btn.disabled = false;
         setStatus('error', '输入文件有问题，请按下面红字里的说明修正后再点「开始排课」');
         return;
       }
-      setBusy(true);
       $('btn-run-text').textContent = '排课中...';
       $('btn-spinner').classList.remove('hidden');
       const cancelBtn = $('btn-cancel');
       cancelBtn.disabled = false;
       cancelBtn.textContent = '取消排课';
       cancelBtn.classList.remove('hidden');
-      setStatus('running', '正在排课，请稍候…（一般约 3 分钟，班级越多越久）');
+      setStatus('running', '正在排课，复杂条件可能需要更长时间。');
       showProgress();
       startProgressPolling();
       $('result-area').classList.add('hidden');
@@ -759,16 +741,16 @@
           outputDir: outputDir
         });
         if (r.code === 0) {
-          setStatus('success', '排课完成：' + r.message);
+          setStatus('success', r.message);
         } else if (r.code === 1) {
-          setStatus('warn', '排课完成（有警告）：' + r.message, r.warnings);
+          setStatus('warn', r.message + '，请核对提示。', r.warnings);
         } else if ((r.message || '').indexOf('已取消') === 0) {
           // 用户自己按的取消，不是出错 —— 用中性样式，不要吓人
           setStatus('ready', r.message);
         } else {
           setStatus('error', '排课失败：' + r.message, r.warnings);
         }
-        renderResult(r);
+        await renderResult(r);
       } catch (e) {
         logErr('调用排课', e);
         setStatus('error', '调用失败：' + e);
@@ -778,7 +760,7 @@
         $('btn-spinner').classList.add('hidden');
         cancelBtn.classList.add('hidden');
         const failed = $('status').classList.contains('error');
-        // 失败时给个出口：日志目录里有本次的引擎日志（外壳保留的）
+        // 失败时可查看不含原始文件内容的运行记录。
         $('log-hint').classList.toggle('hidden', !failed);
         if (failed) {
           // 失败时保留进度条与最后一条进度：让人看得见停在哪一步。
@@ -829,9 +811,13 @@
     // 而本项目没有 capabilities 配置 → 调用被 ACL 静默拒绝，
     // config.json 里的 window_state 一直是 null：这个功能从来没生效过。
 
-    // textarea 输入时实时保存特殊要求
+    // 不从本地存储恢复或保存可能含姓名的特殊要求。
     $('requirements').addEventListener('input', () => {
-      try { localStorage.setItem('paike_requirements', $('requirements').value); } catch (e) {}
+      clearPrompt();
+      lastValidationKey = null;
+      validationSerial++;
+      pendingCheck = null;
+      $('validation-result').style.display = 'none';
     });
 
     // ==================== 新手教程 ====================
@@ -839,7 +825,7 @@
       {
         icon: '👋',
         title: '欢迎使用排课助手',
-        desc: '我是你的排课小帮手！上传教师、班级和课时标准数据，告诉我你的特殊要求，我就能排出多套可对比的课表供你挑选（一般约 3 分钟，班级越多越久）。数据都只在你自己的电脑上处理，不会上传。'
+        desc: '我是你的排课小帮手！选择本机的教师、班级和课时标准表，告诉我你的特殊要求，我就能排出多套可对比的课表供你挑选。数据都只在你自己的电脑上处理，不会上传。'
       },
       {
         icon: '📊',
@@ -849,7 +835,7 @@
       {
         icon: '📝',
         title: '第二步：写特殊要求（可选）',
-        desc: '简单的要求直接写，比如「T30教C05英语」。复杂一点的（某老师某天没空、某班某节不排课、某老师最多带几个班）不用自己琢磨语法——点下面的「不会写？用 AI 帮你转」，它会把你写的话整理成一段提示词（里面的姓名会自动换成编号，真实姓名不外发），你拿这段提示词去问任意 AI，再把回给你的内容整段粘回来就行。内容会自动保存，下次打开还在；没有特殊要求就留空。'
+        desc: '指定任课可按「T30教C05英语」填写。其他要求请参考「书写规范」里的 JSON 示例。只在本次使用，关闭程序后不保存。包含真实信息的内容请始终离线处理。'
       },
       {
         icon: '📁',
@@ -859,7 +845,7 @@
       {
         icon: '🚀',
         title: '最后一步：开始排课',
-        desc: '点击蓝色的「开始排课」，大约 3 分钟出 3 套方案。点开方案卡片能看评分和各项明细，挑最满意的一套用。中途想改主意，点「取消排课」就能停下；万一没排出来，结果里会有「打开日志文件夹」，里面有本次的日志，方便查原因。'
+        desc: '点击蓝色的「开始排课」，默认生成 3 套方案。点开方案卡片能看评分和各项明细，挑最满意的一套用。中途想改主意，点「取消排课」就能停下；万一没排出来，结果里会有「打开日志文件夹」，里面会记录本次运行阶段和耗时。'
       },
       {
         icon: '⚙️',

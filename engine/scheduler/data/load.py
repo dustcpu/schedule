@@ -10,6 +10,7 @@ input.xlsx 格式（4 个 sheet，任课安排可选）：
 旧的 3-sheet 格式（班级 / 教师 / 课程）已不再支持，检测到会给出明确提示。
 """
 import json
+from collections import Counter
 import os
 import re
 
@@ -242,6 +243,8 @@ class Problem:
     # 特殊要求「覆盖度」（2026-10-11）：total / ok / bad / notes。
     # 用来在结果文件里明确写出"N 条要求里几条没生效"，而不是让人从警告里自己找。
     req_coverage: Dict[str, Any] = field(default_factory=dict)
+    subject_count: int = 0
+    assignment_count: int = 0
 
     @property
     def walk_enabled(self) -> bool:
@@ -262,22 +265,35 @@ def _find_sheet(wb, names):
     return None
 
 
-def _read_rows(ws):
-    rows = list(ws.iter_rows(values_only=True))
-    if not rows:
-        return []
-    headers = [_norm_header(h) for h in rows[0]]
+def _read_rows(ws, required=()):
+    rows = iter(ws.iter_rows(values_only=True))
+    headers = [_norm_header(h) for h in next(rows, ())]
+    for aliases in required:
+        if not any(name in headers for name in aliases):
+            raise DataError(f"「{ws.title}」表缺少列：{aliases[0]}")
+    duplicates = [h for h, n in Counter(headers).items() if h and n > 1]
+    if duplicates:
+        raise DataError(f"「{ws.title}」表的列名重复：{duplicates[0]}")
     out = []
-    for r in rows[1:]:
-        if r is None or all(c is None or str(c).strip() == "" for c in r):
-            continue
-        d = {}
-        for i, h in enumerate(headers):
-            if not h:
-                continue
-            d[h] = r[i] if i < len(r) else None
-        out.append(d)
+    for i, row in enumerate(rows, 2):
+        fields = {h: v for h, v in zip(headers, row) if h}
+        if any(v is not None and str(v).strip() for v in fields.values()):
+            fields[None] = i
+            out.append(fields)
     return out
+
+
+def _weekly_number(row, column, alias=None):
+    value = row.get(column, row.get(alias) if alias else None)
+    if value is None or str(value).strip() == "":
+        return 0
+    try:
+        n = float(str(value).strip())
+        if n.is_integer() and 0 <= n <= 1000:
+            return int(n)
+    except ValueError:
+        pass
+    raise DataError(f"「课时标准」第 {row[None]} 行的「{column}」必须是非负整数")
 
 
 def _cell_str(v):
@@ -296,7 +312,7 @@ def _cell_int(v, default=0):
 def _load_classes(ws):
     if ws is None:
         raise DataError("input.xlsx 缺少「班级」sheet")
-    rows = _read_rows(ws)
+    rows = _read_rows(ws, [("班级ID", "班级编号"), ("班级名称", "班级"), ("年级",)])
     if not rows:
         raise DataError("「班级」sheet 为空，至少需要 1 个班级")
     out = []
@@ -304,7 +320,7 @@ def _load_classes(ws):
     for r in rows:
         cid = _cell_str(r.get("班级ID") or r.get("班级编号"))
         if not cid:
-            continue
+            raise DataError(f"「班级」第 {r[None]} 行缺少班级ID")
         if cid in seen:
             raise DataError(f"「班级」sheet 中班级ID 重复：{cid}")
         seen.add(cid)
@@ -319,23 +335,29 @@ def _load_classes(ws):
         ))
     if not out:
         raise DataError("「班级」sheet 未解析到有效行（缺少「班级ID」列？）")
+    if len({ci.name or ci.id for ci in out}) != len(out):
+        raise DataError("班级名称重复，课表列无法区分。请为各班填写唯一班级名称。")
     return out
 
 
 def _load_teachers(ws):
     if ws is None:
-        return {}
+        raise DataError("缺少「教师」工作表")
     out = {}
-    for r in _read_rows(ws):
+    for r in _read_rows(ws, [("教师ID", "教师编号"), ("教师姓名", "姓名"), ("任教学科", "学科")]):
         tid = _cell_str(r.get("教师ID") or r.get("教师编号"))
         if not tid:
-            continue
+            raise DataError(f"「教师」第 {r[None]} 行缺少教师ID")
+        if tid in out:
+            raise DataError(f"「教师」第 {r[None]} 行教师ID 重复：{tid}")
         out[tid] = TeacherInfo(
             id=tid,
             name=_cell_str(r.get("教师姓名") or r.get("姓名")) or tid,
             subject=normalize_subject(_cell_str(r.get("任教学科") or r.get("学科"))),
             duty=_cell_str(r.get("职务")),
         )
+    if not out:
+        raise DataError("「教师」表没有有效数据")
     return out
 
 
@@ -343,15 +365,19 @@ def _load_period_standards(ws):
     if ws is None:
         return []
     out = []
-    for r in _read_rows(ws):
-        subj = _cell_str(r.get("学科") or r.get("科目"))
+    seen = set()
+    for r in _read_rows(ws, [("学科", "科目"), ("选考周课时", "选考课时"), ("非选考周课时", "非选考课时")]):
+        subj = normalize_subject(_cell_str(r.get("学科") or r.get("科目")))
         if not subj:
-            continue
+            raise DataError(f"「课时标准」第 {r[None]} 行缺少学科")
+        if subj in seen:
+            raise DataError(f"「课时标准」第 {r[None]} 行学科重复：{subj}（含同义写法）")
+        seen.add(subj)
         out.append(PeriodStandard(
-            subject=normalize_subject(subj),
-            elective_periods=_cell_int(r.get("选考周课时") or r.get("选考课时"), 0),
-            non_elective_periods=_cell_int(r.get("非选考周课时") or r.get("非选考课时"), 0),
-            block_len=_cell_int(r.get("连堂节数"), 0),
+            subject=subj,
+            elective_periods=_weekly_number(r, "选考周课时", "选考课时"),
+            non_elective_periods=_weekly_number(r, "非选考周课时", "非选考课时"),
+            block_len=_weekly_number(r, "连堂节数"),
             consec_day=_cell_int(r.get("连堂日"), 0),
         ))
     return out
@@ -365,7 +391,7 @@ def _load_teaching_assignments(ws):
         tid = _cell_str(r.get("教师ID") or r.get("教师编号"))
         cid = _cell_str(r.get("班级ID") or r.get("班级编号"))
         if not tid or not cid:
-            continue
+            raise DataError(f"「任课安排」第 {r[None]} 行缺少教师ID或班级ID")
         out.append({
             "teacher_id": tid,
             "class_id": cid,
@@ -583,8 +609,10 @@ def _parse_teacher_constraints(text, teachers, classes):
     if not text:
         return result, unparsed, unsupported
     text = text.lstrip('\ufeff')
-    name_to_tid = {t.name: tid for tid, t in teachers.items()}
-    cname_to_cid = {c.name: c.id for c in classes}
+    teacher_counts = Counter(t.name for t in teachers.values())
+    class_counts = Counter(c.name for c in classes)
+    name_to_tid = {t.name: tid for tid, t in teachers.items() if teacher_counts[t.name] == 1}
+    cname_to_cid = {c.name: c.id for c in classes if c.name and class_counts[c.name] == 1}
     all_subjects = set(t.subject for t in teachers.values() if t.subject)
     class_ids = {c.id for c in classes}
     # 2a: 用户习惯像记笔记一样写「1.」「1、」「（1）」「①」「- 」等列表标记，
@@ -660,7 +688,7 @@ def _parse_teacher_constraints(text, teachers, classes):
             cid = cm.group(1)
             subj = cm.group(2).strip()
         else:
-            for cname, cid_tmp in cname_to_cid.items():
+            for cname, cid_tmp in sorted(cname_to_cid.items(), key=lambda kv: -len(kv[0])):
                 if rest.startswith(cname):
                     cid = cid_tmp
                     subj = normalize_subject(rest[len(cname):].strip())
@@ -675,7 +703,7 @@ def _parse_teacher_constraints(text, teachers, classes):
             if s in subj:
                 matched = s
                 break
-        if matched:
+        if matched and teachers[tid].subject == matched and matched not in NO_TEACHER_SUBJECTS:
             result[(cid, matched)] = tid
         else:
             unparsed.append(line)
@@ -753,7 +781,7 @@ def _extract_fenced_json(text: str):
     不删的话 JSON 的每一行都会落进"不支持"告警里变成噪音。
     """
     text = text or ""
-    marks = list(re.finditer(r"```[^\n`]*", text))
+    marks = list(re.finditer(r"```(?:json)?[ \t]*", text, re.I))
     blocks: List[str] = []
     keep: List[str] = []
     last = 0
@@ -814,12 +842,12 @@ def _validate_structured_item(item, teachers, class_ids, cfg):
     if not isinstance(item, dict):
         return None, "不是对象（应为 {\"type\": ...}）"
     t = item.get("type")
-    if t not in _STRUCTURED_TYPES:
+    if not isinstance(t, str) or t not in _STRUCTURED_TYPES:
         return None, (f"未知类型「{t}」。只支持：{'、'.join(_STRUCTURED_TYPES)}"
                       f"（宁可弃权，不要猜）")
 
     def _tid_ok(token):
-        if token in teachers:
+        if isinstance(token, str) and token in teachers:
             return token
         return _resolve_id(str(token), list(teachers))
 
@@ -848,7 +876,12 @@ def _validate_structured_item(item, teachers, class_ids, cfg):
                         continue
                     m = re.fullmatch(r"(\d+)\s*[-~－]\s*(\d+)", piece)
                     if m:                      # 区间，如 "6-8"
-                        toks.extend(range(int(m.group(1)), int(m.group(2)) + 1))
+                        if max(map(len, m.groups())) > 5:
+                            return None, f"{name} 超出范围"
+                        first, last = map(int, m.groups())
+                        if not lo <= first <= last <= hi:
+                            return None, f"{name} 的范围应在 {lo}~{hi} 以内"
+                        toks.extend(range(first, last + 1))
                         continue
                     if weekday:
                         mw = re.fullmatch(r"(?:周|星期|礼拜)?([一二三四五六日天1-7])", piece)
@@ -884,15 +917,17 @@ def _validate_structured_item(item, teachers, class_ids, cfg):
         tid = _tid_ok(item.get("teacher"))
         if not tid:
             return None, f"教师「{item.get('teacher')}」不在「教师」表里"
-        cid = item.get("class")
+        cid = str(item.get("class") or "")
         if cid not in class_ids:
-            cid2 = _resolve_id(str(cid), list(classes))
+            cid2 = _resolve_id(cid, list(class_ids))
             if not cid2:
                 return None, f"班级「{cid}」不在「班级」表里"
             cid = cid2
         subj = normalize_subject(str(item.get("subject") or "").strip())
         if not subj:
             return None, "缺少 subject"
+        if teachers[tid].subject != subj or subj in NO_TEACHER_SUBJECTS:
+            return None, f"教师 {tid} 不能担任「{subj}」，请检查任教学科"
         return ("assign_teacher", {"teacher": tid, "class": cid, "subject": subj})
 
     if t in ("teacher_unavailable", "teacher_no_double_day"):
@@ -910,9 +945,9 @@ def _validate_structured_item(item, teachers, class_ids, cfg):
         return (t, {"teacher": tid, "days": days})
 
     if t == "class_unavailable":
-        cid = item.get("class")
+        cid = str(item.get("class") or "")
         if cid not in class_ids:
-            cid2 = _resolve_id(str(cid), list(classes))
+            cid2 = _resolve_id(cid, list(class_ids))
             if not cid2:
                 return None, f"班级「{cid}」不在「班级」表里"
             cid = cid2
@@ -984,8 +1019,8 @@ def load_structured_constraints(in_dir, requirements_text, teachers, classes, cf
     fenced, cleaned = _extract_fenced_json(requirements_text)
     for i, data in enumerate(fenced, 1):
         sources.append((f"requirements.txt 围栏块{i}", data))
-    path = os.path.join(in_dir, "structured_requirements.json")
-    if os.path.exists(path):
+    path = os.path.join(in_dir, "structured_requirements.json") if in_dir else None
+    if path and os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8-sig") as f:
                 sources.append(("structured_requirements.json", json.load(f)))
@@ -1011,7 +1046,11 @@ def load_structured_constraints(in_dir, requirements_text, teachers, classes, cf
         #   unrecognized，绝对不要编造」—— 结果引擎从来不读这个字段：
         #   AI 报了警、软件把报警丢了 → 教务以为全都生效了。
         #   这是最糟的失败方式（比直接报错还糟）：课表少做了一条要求却看不出来。
-        for raw in (data.get("unrecognized") or []):
+        unrecognized = data.get("unrecognized") or []
+        if not isinstance(unrecognized, list):
+            _bad(f"{label} 的 unrecognized 不是列表")
+            unrecognized = []
+        for raw in unrecognized:
             txt = str(raw).strip()
             if not txt:
                 continue
@@ -1053,6 +1092,8 @@ def load_structured_constraints(in_dir, requirements_text, teachers, classes, cf
                     cov["total"] -= 1        # 被覆盖掉的那条不再单独算一条
                 elif key not in assign_overrides:
                     cov["ok"] += 1
+                else:
+                    cov["total"] -= 1
                 assign_overrides[key] = fields["teacher"]
                 continue
             constraints.append(StructuredConstraint(
@@ -1148,14 +1189,17 @@ def apply_homeroom_own_class(courses, classes, teachers, cfg, warnings):
         return
     by_key = {(c.class_id, c.subject): c for c in courses}
     added = 0
-    no_teacher, no_subject, no_course, locked = [], [], [], []
+    no_teacher, no_subject, no_course = [], [], []
     for ci in classes:
         raw = (getattr(ci, "homeroom", "") or "").strip()
         if not raw:
             continue
         tid = raw if raw in teachers else _resolve_id(raw, list(teachers))
         if not tid:                       # 表里那列写的是姓名的情况
-            tid = next((t.id for t in teachers.values() if t.name == raw), None)
+            matches = [t.id for t in teachers.values() if t.name == raw]
+            if len(matches) > 1:
+                raise DataError(f"班级 {ci.id} 的班主任姓名有重名，请改填教师ID")
+            tid = matches[0] if matches else None
         ci.homeroom = tid or ""           # 归一；解析不了就置空，避免下游重复告警
         if not tid:
             no_teacher.append(f"{ci.id}（{raw}）")
@@ -1169,15 +1213,39 @@ def apply_homeroom_own_class(courses, classes, teachers, cfg, warnings):
             no_course.append(f"{ci.id} 的「{subj}」")
             continue
         if getattr(c, "locked", False):
-            # 该课已被「特殊要求」显式指定给别人 —— 用户意图优先，不覆盖
+            # 两条硬要求不能互相覆盖。
             if c.teacher_id != tid:
-                locked.append(f"{ci.id}（{subj}已指定给 {c.teacher_id}）")
+                raise DataError(f"班级 {ci.id} 的「{subj}」已指定给 {c.teacher_id}，"
+                                f"与班主任 {tid} 必须教本班冲突。请修改任课安排或关闭班主任任课开关。")
             continue
         cands = list(c.teacher_candidates or [])
         if tid not in cands:
             cands.append(tid)
             c.teacher_candidates = cands
             added += 1
+    # 班主任已经占用了一部分任课名额。按这个事实重排剩余课程的候选，
+    # 避免同科班主任集中时，截断后的候选恰巧全是已经满负荷的教师。
+    fixed = {ci.id: ci.homeroom for ci in classes if ci.homeroom in teachers}
+    affected = {teachers[tid].subject for tid in fixed.values()} - NO_TEACHER_SUBJECTS
+    for subject in sorted(affected):
+        pool = [t for t in teachers if teachers[t].subject == subject]
+        load = dict.fromkeys(pool, 0)
+        free = []
+        for c in courses:
+            if c.subject != subject:
+                continue
+            tid = c.teacher_id if c.locked else fixed.get(c.class_id)
+            if tid in load:
+                load[tid] += c.weekly
+                c.teacher_candidates = [tid]
+                c.teacher_id = tid
+            else:
+                free.append(c)
+        for c in free:
+            cands = sorted(pool, key=lambda t: (load[t], t))[:max(1, len(c.teacher_candidates))]
+            c.teacher_candidates = cands
+            c.teacher_id = cands[0] if len(cands) == 1 else None
+            load[cands[0]] += c.weekly
     if added:
         warnings.append(
             f"班主任必须教自己带的班：已把 {added} 位班主任补进其本班课程的候选")
@@ -1185,7 +1253,6 @@ def apply_homeroom_own_class(courses, classes, teachers, cfg, warnings):
         (no_teacher, "「班主任」在教师表里找不到"),
         (no_subject, "班主任没有任教学科"),
         (no_course, "班主任所任教的学科在其本班没有课时"),
-        (locked, "对应课程已被显式指定给别的教师"),
     ):
         if items:
             show = "、".join(items[:5]) + ("…" if len(items) > 5 else "")
@@ -1200,7 +1267,7 @@ def _pick_candidates(subj, teachers_by_subject, teacher_load, k: int,
 
     教师ID 作为并列时的兜底排序键，保证候选顺序可复现。
 
-    prefer / load_cap / add_weekly（2026-10-11 新增，Irene 反馈"老师优先连着教两个班"）：
+    prefer / load_cap / add_weekly（2026-10-11 新增，教务 反馈"老师优先连着教两个班"）：
     若 prefer（**相邻班**已经在教这门课的那位老师）**加上这门课之后**仍不超过
     load_cap，就把他排到第一位并保证进入候选。这让贪心热启动天然产出
     "一位老师带相邻的几个班"，求解器从一个好起点出发 —— 只靠软权重
@@ -1256,16 +1323,20 @@ def _repair_candidate_coverage(courses, teachers, k: int, teacher_load, warnings
 
 def _generate_courses_new(classes, teachers, standards, assignments, warnings,
                           teacher_constraints=None, candidate_k: int = 3):
-    std_map = {s.subject: s for s in standards}
+    class_ids = {c.id for c in classes}
     assignment_map = {}
     for a in assignments:
         tid = a["teacher_id"]
         cid = a["class_id"]
         subj = a["subject"]
-        if not subj and tid in teachers:
-            subj = teachers[tid].subject
-        if subj:
-            assignment_map[(cid, subj)] = tid
+        if tid not in teachers or cid not in class_ids:
+            raise DataError(f"「任课安排」中教师ID {tid} 或班级ID {cid} 未登记，请核对编号")
+        subj = subj or teachers[tid].subject
+        if not subj or subj != teachers[tid].subject:
+            raise DataError(f"「任课安排」中 {tid} 的任教学科与「{subj}」不符")
+        if (cid, subj) in assignment_map and assignment_map[cid, subj] != tid:
+            raise DataError(f"「任课安排」中 {cid} 的「{subj}」指定了不同教师")
+        assignment_map[(cid, subj)] = tid
     if teacher_constraints:
         assignment_map.update(teacher_constraints)
 
@@ -1301,6 +1372,10 @@ def _generate_courses_new(classes, teachers, standards, assignments, warnings,
         if tid in teacher_load:
             teacher_load[tid] += weekly_of.get((cid, subj), 0)
 
+    for (cid, subj) in assignment_map:
+        if (cid, subj) not in weekly_of or subj in NO_TEACHER_SUBJECTS:
+            warnings.append(f"{cid} 的「{subj}」没有课时或无需任课教师，该指定未生效")
+
     # ---- Pass C：逐条生成候选教师（不再"定死"一人）----
     # 教师带相邻班（2026-10-11）：给贪心 hint 加"相邻班优先续带"的偏好。
     #   fair[s] = ceil(该学科总周课时 / 该学科教师数) —— 一位老师"应分到"的周课时。
@@ -1331,7 +1406,7 @@ def _generate_courses_new(classes, teachers, standards, assignments, warnings,
             tid = assignment_map.get((ci.id, subj))
             if tid:                                   # 显式指派：收缩为 1 人并锁定
                 cands, locked = [tid], True
-                teacher_load[tid] = teacher_load.get(tid, 0) + weekly
+                # 显式指派已在 Pass B 统一记账。
             else:                                     # 自动：产出 K 位有序候选
                 prev = last_of_subj.get(subj)
                 prefer = (prev[1] if prev and _rank(ci.id) - prev[0] == 1 else None)
@@ -1360,7 +1435,7 @@ def _generate_courses_new(classes, teachers, standards, assignments, warnings,
     if auto_assigned > 0:
         warnings.append(
             f"有 {auto_assigned} 条课程未指定教师，已按学科与工作量各生成 "
-            f"{candidate_k} 位候选教师，由排课引擎在排课的同时决定最终任课"
+            f"至多 {candidate_k} 位初始候选教师，由排课引擎在排课的同时决定最终任课"
             f"（每门课恰好 1 位教师）。如需固定某位教师，"
             f"可在「特殊要求」中输入（格式：T001教C01语文）。"
         )
@@ -1389,6 +1464,11 @@ def load_problem(in_dir):
     if xlsx_path is None:
         raise DataError("输入目录里没有 input.xlsx")
 
+    return load_excel_problem(xlsx_path, in_dir=in_dir)
+
+
+def load_excel_problem(xlsx_path, *, in_dir=None, hard_limits=None, requirements=""):
+    """直接预检单个工作簿时，绝不读取它旁边的文本或配置文件。"""
     try:
         wb = load_workbook(xlsx_path, data_only=True, read_only=True)
     except Exception as e:
@@ -1397,6 +1477,13 @@ def load_problem(in_dir):
             f"打不开「{os.path.basename(xlsx_path)}」：{e}。"
             f"请先关闭正在打开该文件的 Excel，或换一个没被占用的文件。"
         ) from e
+    try:
+        return _read_problem(wb, in_dir, hard_limits, requirements)
+    finally:
+        wb.close()
+
+
+def _read_problem(wb, in_dir, hard_limits, requirements):
     warnings_list = []
 
     # 格式判定放在最前面：旧格式（班级/教师/课程 3 个 sheet）已不再支持，
@@ -1406,7 +1493,6 @@ def load_problem(in_dir):
     period_ws = _find_sheet(wb, ["课时标准", "课时", "period_standards"])
     if period_ws is None:
         legacy = _find_sheet(wb, ["课程", "课程表", "courses"])
-        wb.close()
         if legacy is not None:
             raise DataError(
                 "检测到旧格式输入（班级/教师/课程），本版本已不再支持。"
@@ -1420,16 +1506,14 @@ def load_problem(in_dir):
     teachers = _load_teachers(_find_sheet(wb, ["教师", "教师表", "teachers"]))
 
     # 配置要早于课程生成：候选教师数 K 由 solver 配置决定
-    cfg = Config()
-    hl_path = os.path.join(in_dir, "hard_limits.json")
-    if os.path.exists(hl_path):
-        try:
+    hl_path = os.path.join(in_dir, "hard_limits.json") if in_dir else None
+    try:
+        if hl_path and os.path.exists(hl_path):
             with open(hl_path, "r", encoding="utf-8-sig") as f:
-                hl = json.load(f)
-            cfg = load_from_hard_limits(hl)
-        except Exception as e:
-            cfg = Config()
-            warnings_list.append(f"hard_limits.json 解析失败：{e}")
+                hard_limits = json.load(f)
+        cfg = load_from_hard_limits(hard_limits or {})
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        raise DataError(f"排课设置读取失败，请检查 hard_limits.json：{e}") from e
 
     # 候选教师数：关闭教师决策时强制为 1（等价预分配，全链路回退）
     candidate_k = int(getattr(cfg.solver, "teacher_candidate_k", 3) or 3)
@@ -1439,14 +1523,13 @@ def load_problem(in_dir):
 
     # 先读 requirements —— 教师指定必须在「生成课程」时就参与负载记账，
     # 否则已指派的教师会被贪心当成最闲的人继续压课（会导致整表无解）。
-    requirements = ""
-    req_path = os.path.join(in_dir, "requirements.txt")
-    if os.path.exists(req_path):
+    req_path = os.path.join(in_dir, "requirements.txt") if in_dir else None
+    if req_path and os.path.exists(req_path):
         try:
-            with open(req_path, "r", encoding="utf-8") as f:
+            with open(req_path, "r", encoding="utf-8-sig") as f:
                 requirements = f.read().strip()
-        except Exception:
-            requirements = ""
+        except (OSError, UnicodeError) as e:
+            raise DataError("无法读取特殊要求，请保存为 UTF-8 文本") from e
     # 结构化约束（双通道）：① 输入目录可选文件 structured_requirements.json
     # ② requirements.txt 里的 ```json 围栏块（约束转换器产出）。
     # 必须在解析教师指定之前做——围栏块要从文本里剥掉，assign 类要并入指定任课。
@@ -1462,6 +1545,12 @@ def load_problem(in_dir):
         teacher_constraints[key] = tid
 
     standards = _load_period_standards(period_ws)
+    if not cfg.consecutive.only_core_subjects:
+        for std in standards:
+            if std.block_len > 1 and cfg.consecutive.day_of(std.subject) is None:
+                if not 1 <= std.consec_day <= NUM_DAYS:
+                    raise DataError(f"「{std.subject}」要求连堂，请在课时标准填写连堂日（1 到 5）")
+                cfg.consecutive.extra_days[std.subject] = std.consec_day
     assignments = _load_teaching_assignments(
         _find_sheet(wb, ["任课安排", "任课", "teaching_assignments"]))
 
@@ -1479,7 +1568,7 @@ def load_problem(in_dir):
         warnings_list.append(
             f"走班已启用：{len(walk_slots)} 个独立时间、{len(teaching_classes)} 个教学班"
             f"（走班时段的常规课会自动让位）。")
-    elif _walk_ws is not None or _tc_ws is not None:
+    elif (_walk_ws is not None and _read_rows(_walk_ws)) or (_tc_ws is not None and _read_rows(_tc_ws)):
         # ⚠️ 这里用「表存不存在」判断，不能只用 walk_slots/teaching_classes 是否为空：
         #    只填「走班教学班」时，它的独立时间指向不存在的「走班时间」→ 条目被逐条丢掉，
         #    两个列表都空，那样就什么都不会提示（2026-10-10 实测踩到）。
@@ -1517,17 +1606,15 @@ def load_problem(in_dir):
         teacher_constraints, candidate_k=candidate_k)
     warnings_list.append(f"新格式：{len(standards)} 门学科标准，生成 {len(courses)} 条课程")
 
-    wb.close()
-
     # 统一应用教师指定：生成课程时已套用（此处幂等），
     # 但仍要保留——它承担两个用户可见职责：
     #   ① 输出「已解析 N 条、成功应用 M 条」；
     #   ② 对匹配不到的指定按协议 §6 给出 skipped 告警，避免静默丢弃。
+    applied, skipped = 0, []
     if teacher_constraints:
-        applied, skipped = 0, []
         for (cid, subj), tid in teacher_constraints.items():
             hit = [c for c in courses if c.class_id == cid and c.subject == subj]
-            if not hit:
+            if not hit or subj in NO_TEACHER_SUBJECTS:
                 skipped.append(f"{tid}教{cid}{subj}")
                 continue
             c = hit[0]
@@ -1543,13 +1630,25 @@ def load_problem(in_dir):
             show = "、".join(skipped[:5]) + ("…" if len(skipped) > 5 else "")
             warnings_list.append(f"以下教师指定在课程表中找不到对应条目，已忽略：{show}")
 
+    # 走班由教学班表独立指定任课，不应让常规班级的指定被静默覆盖。
+    locked_courses = {(c.class_id, c.subject) for c in courses if c.locked}
+    for tc in teaching_classes:
+        for cid in tc.source_classes:
+            if (cid, tc.subject) in locked_courses:
+                raise DataError(f"{cid} 的「{tc.subject}」已走班，请只在「走班教学班」表中指定任课教师")
+    walk_keys = {(cid, tc.subject) for tc in teaching_classes for cid in tc.source_classes}
+    regular = [c for c in courses if (c.class_id, c.subject) not in walk_keys]
     # H29 班主任须在本班任课（设置页开关，默认关）。
     # 必须放在"教师指定"之后：被显式指定给别人的课不能覆盖，这里只补候选。
-    apply_homeroom_own_class(courses, classes, teachers, cfg, warnings_list)
+    apply_homeroom_own_class(regular, classes, teachers, cfg, warnings_list)
+    if cfg.homeroom_must_teach_own:
+        for c in courses:
+            if c.teacher_candidates:
+                hint_assign[c.class_id, c.subject] = c.teacher_candidates[0]
 
     # 结构化约束·教师连堂禁日：见 apply_structured_double_bans（独立成函数，
     # 供手工构造 Problem 的测试复用同一条收缩逻辑）。
-    apply_structured_double_bans(courses, structured_reqs, teachers, cfg,
+    apply_structured_double_bans(regular, structured_reqs, teachers, cfg,
                                  warnings_list, hint_assign)
 
     if unparsed_specs:
@@ -1602,9 +1701,10 @@ def load_problem(in_dir):
     req_bad_notes: List[str] = list(req_cov.get("notes") or [])
     req_bad_notes += [f"像是教师指定但没看懂：{x}" for x in unparsed_specs]
     req_bad_notes += [f"这类自然语言目前不支持：{x}" for x in unsupported_specs]
-    req_total = (int(req_cov.get("total", 0))
+    req_bad_notes += [f"没有可指派的课程：{x}" for x in skipped]
+    req_total = (int(req_cov.get("total", 0)) - len(assign_struct) + len(teacher_constraints)
                  + len(unparsed_specs) + len(unsupported_specs))
-    req_ok = int(req_cov.get("ok", 0))
+    req_ok = int(req_cov.get("ok", 0)) - len(assign_struct) + applied
     req_bad = max(0, req_total - req_ok)
     if req_total:
         if req_bad:
@@ -1615,6 +1715,7 @@ def load_problem(in_dir):
             warnings_list.append(f"特殊要求汇总：共 {req_total} 条，全部生效。")
 
     p = Problem(classes=classes, teachers=teachers, courses=courses,
+                subject_count=len(standards), assignment_count=len(assignments),
                 requirements=requirements, config=cfg, warnings=warnings_list,
                 hint_assign=hint_assign, structured=structured_reqs,
                 walk_slots=walk_slots, teaching_classes=teaching_classes,
@@ -1692,14 +1793,16 @@ def _post_process(p):
 
     if cfg.solver.self_study_fill:
         for ci in p.classes:
-            has_ss = any(c.subject == "自习" and c.class_id == ci.id for c in p.courses)
-            if has_ss:
-                continue
+            study = next((c for c in p.courses if c.subject == SELF_STUDY
+                          and c.class_id == ci.id and not c.is_walk), None)
             # 走班课（is_walk）不由常规课表承载、走班格也已被占住，两者都要扣掉
             used = sum(c.weekly for c in p.courses
                        if c.class_id == ci.id and not getattr(c, "is_walk", False))
             rest = grid - used - _walk_cells_of(p, ci.id)
-            if rest > 0:
+            if rest > 0 and study:
+                study.weekly += rest
+                p.warnings.append(f"班级 {ci.id} 剩余 {rest} 节已合并到自习课时")
+            elif rest > 0:
                 p.courses.append(CourseReq(
                     class_id=ci.id, subject="自习", teacher_id=None,
                     weekly=rest, block_len=0))

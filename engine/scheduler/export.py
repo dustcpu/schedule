@@ -127,6 +127,12 @@ def write_xlsx(path: str, plans: List[Plan], problem: Problem) -> None:
         _write_assign_sheet(wb, f"任课表{p.index}", p, problem, border)
         _write_walk_sheet(wb, f"走班表{p.index}", p, problem, border)
 
+    # 工作簿中的名称、编号和备注均为文本，不让表格软件将它们解释为公式。
+    for sheet in wb:
+        for row in sheet:
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
     wb.save(path)
 
 
@@ -355,11 +361,11 @@ def write_pdf(path: str, task_id: str, plans: List[Plan], problem: Problem,
     # 第 1 页：总览
     story.append(Paragraph("排课结果总览", title_style))
     story.append(Spacer(1, 6 * mm))
-    story.append(Paragraph(f"任务 ID：{task_id}", body))
+    story.append(Paragraph(f"任务 ID：{_esc(task_id)}", body))
     story.append(Paragraph(f"班级数：{len(problem.classes)}　　方案数：{len(plans)}", body))
     if requirements:
         story.append(Spacer(1, 3 * mm))
-        story.append(Paragraph(f"特殊要求：{requirements[:60]}", body))
+        story.append(Paragraph(f"特殊要求：{_esc(requirements[:60])}", body))
 
     # 特殊要求「覆盖度」提示（2026-10-11）：与 result.xlsx 的「总览」页同一口径 ——
     # 只要存在"未生效"的要求就红字列出，避免课表悄悄少了要求、而看的人不知道。
@@ -378,7 +384,7 @@ def write_pdf(path: str, task_id: str, plans: List[Plan], problem: Problem,
     data = [["编号", "方案名", "评分", "特点"]]
     for p in plans:
         data.append([str(p.index), p.name, f"{p.score:.1f}", p.note])
-    t = Table(data, colWidths=[16 * mm, 32 * mm, 16 * mm, 104 * mm])
+    t = Table(data, colWidths=[16 * mm, 32 * mm, 16 * mm, 205 * mm])
     t.setStyle(TableStyle([
         ("FONTNAME", (0, 0), (-1, -1), font),
         ("FONTSIZE", (0, 0), (-1, -1), 9),
@@ -402,7 +408,7 @@ def write_pdf(path: str, task_id: str, plans: List[Plan], problem: Problem,
                                     alignment=1)  # TA_CENTER
         # 走班格可能是多行文本；reportlab 的纯字符串不解析换行，转 Paragraph 才能换行
         rendered = [
-            [Paragraph(str(v).replace("\n", "<br/>"), cell_style)
+            [Paragraph(_esc(v).replace("\n", "<br/>"), cell_style)
              if isinstance(v, str) and "\n" in v else str(v)
              for v in row]
             for row in rows]

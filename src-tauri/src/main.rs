@@ -10,12 +10,12 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH, Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -63,23 +63,13 @@ fn app_log(msg: &str) {
 /// （下载模板失败、打开日志目录失败、保存设置失败……用户只会觉得"点了没反应"）。
 #[tauri::command]
 fn log_frontend_error(scope: String, message: String) {
-    app_log(&format!("[前端] {} 失败: {}", scope, message));
-}
-
-/// 把引擎日志另存一份到 %APPDATA%\排课助手\logs\。
-///
-/// 临时工作目录在排课结束后会被整个删掉，engine.log 是**唯一**记录求解过程的文件，
-/// 不留一份的话失败现场就彻底没了（此前排查"跑不出结果"只能靠推测，就是栽在这里）。
-fn preserve_engine_log(out_dir: &Path, task_id: &str) {
-    let src = out_dir.join("engine.log");
-    if !src.exists() {
-        return;
-    }
-    let dst = log_dir().join(format!("{}.engine.log", task_id));
-    match fs::copy(&src, &dst) {
-        Ok(_) => app_log(&format!("已保留引擎日志: {}", dst.display())),
-        Err(e) => app_log(&format!("保留引擎日志失败: {}", e)),
-    }
+    // 异常文本可能包含工作簿内容和路径，日志只记操作及错误长度。
+    let action = match scope.as_str() {
+        "输入预检" | "调用排课" | "取消排课" | "保存设置" | "保存输出目录" |
+        "下载输入模板" | "打开日志文件夹" => scope.as_str(),
+        _ => "界面操作",
+    };
+    app_log(&format!("[前端] {} 失败（{} 字节）", action, message.len()));
 }
 
 // ==================== 配置 ====================
@@ -94,10 +84,7 @@ struct Config {
     hard_limits: HardLimits,
     /// 窗口状态（大小和位置，启动时恢复）
     window_state: Option<WindowState>,
-    /// ⚠️ **已废弃，不再写入**（2026-10-09 用户拍板：不记住上次用的输入文件，
-    /// 每次打开都要重新选）。保留字段只为兼容老 `config.json` —— 删字段前请先确认
-    /// 老配置里残留的该键不会导致反序列化失败。读取处已全部移除。
-    last_input_file: Option<String>,
+    // 旧配置中的 last_input_file 由 serde 跳过，不再写入。
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -137,6 +124,10 @@ struct SolverConfig {
     /// 目标方案数
     #[serde(default = "default_num_plans")]
     num_plans: i32,
+    #[serde(default = "default_workers")]
+    workers: i32,
+    #[serde(default = "default_true")]
+    fast_mode: bool,
 }
 
 impl Default for SolverConfig {
@@ -145,12 +136,15 @@ impl Default for SolverConfig {
             max_time_seconds: 60,
             teacher_candidate_k: 5,
             num_plans: 3,
+            workers: default_workers(),
+            fast_mode: true,
         }
     }
 }
 
 fn default_max_time() -> i32 { 60 }
 fn default_candidate_k() -> i32 { 5 }
+fn default_workers() -> i32 { 4 }
 fn default_num_plans() -> i32 { 3 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -264,15 +258,10 @@ impl Default for Config {
                     rule: "老师一般带2个班，一个班上午1-2节，另一个班上午4-5节".to_string(),
                     only_core_subjects: true,
                 },
-                solver: SolverConfig {
-                    max_time_seconds: 60,
-                    teacher_candidate_k: 5,
-                    num_plans: 3,
-                },
+                solver: SolverConfig::default(),
                 extra_constraints: "".to_string(),
             },
             window_state: None,
-            last_input_file: None,
         }
     }
 }
@@ -291,20 +280,28 @@ fn config_path() -> PathBuf {
 }
 
 fn temp_work_dir() -> PathBuf {
-    let dir = config_dir().join("temp");
+    let dir = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir)
+        .join("排课助手").join("temp");
     let _ = fs::create_dir_all(&dir);
     dir
 }
 
-/// 启动时清理 7 天前的临时任务目录
+/// 清理异常关机造成的残留，只识别本应用创建的任务目录。
+fn is_task_dir(name: &str) -> bool {
+    let Some((a, b)) = name.strip_prefix("task_").and_then(|s| s.split_once('_')) else {
+        return false;
+    };
+    !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|v| v.is_ascii_digit())
+}
+
 fn cleanup_old_temp_dirs() {
     let temp = temp_work_dir();
     let now = SystemTime::now();
-    let cutoff = now - Duration::from_secs(7 * 24 * 3600);
+    let cutoff = now - Duration::from_secs(3600);
     if let Ok(entries) = fs::read_dir(&temp) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            if is_task_dir(&entry.file_name().to_string_lossy()) && entry.file_type().is_ok_and(|t| t.is_dir()) {
                 let stale = fs::metadata(&path)
                     .and_then(|m| m.modified())
                     .map(|t| t < cutoff)
@@ -343,7 +340,7 @@ fn get_file_info(path: String) -> FileInfo {
             let modified_ts = meta.modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
+                .map(|d| d.as_micros() as i64)
                 .unwrap_or(0);
             FileInfo { exists: true, size_bytes: size, size_human: human, modified_ts }
         }
@@ -368,17 +365,14 @@ struct ValidateResult {
 // 真正的活儿在 `validate_input_inner`；这一层只负责加日志 ——
 // 预检过去在日志里**一条记录都没有**，"选完文件就不对劲"这类问题根本无从查起。
 #[tauri::command(async)]
-fn validate_input(app: tauri::AppHandle, path: String) -> ValidateResult {
+fn validate_input(app: tauri::AppHandle, path: String, requirements: Option<String>) -> ValidateResult {
     let started = Instant::now();
-    app_log(&format!("[预检] 开始: {}", path));
-    let r = validate_input_inner(app, path);
+    app_log("[预检] 开始");
+    let r = validate_input_inner(app, path, requirements.unwrap_or_default());
     app_log(&format!(
         "[预检] 结束: 耗时 {:.1}s, 有效={}, 错误 {} 条, 警告 {} 条",
         started.elapsed().as_secs_f64(), r.valid, r.errors.len(), r.warnings.len()
     ));
-    for e in r.errors.iter().take(3) {
-        app_log(&format!("[预检]   错误: {}", e));
-    }
     let num = |k: &str| {
         r.stats.get(k).and_then(|v| v.as_u64())
             .map(|v| v.to_string()).unwrap_or_else(|| "-".to_string())
@@ -390,7 +384,12 @@ fn validate_input(app: tauri::AppHandle, path: String) -> ValidateResult {
     r
 }
 
-fn validate_input_inner(app: tauri::AppHandle, path: String) -> ValidateResult {
+fn combined_requirements(text: &str, extra: &str) -> String {
+    [text.trim(), extra.trim()].into_iter().filter(|s| !s.is_empty())
+        .collect::<Vec<_>>().join("\n\n")
+}
+
+fn validate_input_inner(app: tauri::AppHandle, path: String, requirements: String) -> ValidateResult {
     let failed = |msg: String| ValidateResult {
         valid: false,
         errors: vec![msg],
@@ -412,28 +411,44 @@ fn validate_input_inner(app: tauri::AppHandle, path: String) -> ValidateResult {
     };
     args.push("--validate".to_string());
     args.push(path);
+    args.push("--options-stdin".into());
+    let limits = load_config().hard_limits;
+    let options = serde_json::json!({
+        "requirements": combined_requirements(&requirements, &limits.extra_constraints),
+        "hard_limits": limits,
+    });
+    let task = match TaskDir::create(&temp_work_dir(), false) {
+        Ok(t) => t,
+        Err(e) => return failed(e),
+    };
 
     // ⚠️ 保留 UTF-8 环境变量：开发版走的是 `python engine.py`，管道下 python 会
     // 退回系统 ANSI 代码页（cp936/GBK），而这里按 UTF-8 解码 → 中文变乱码。
     // 安装版是打包 exe，它自己在代码里改了流编码，不依赖这两个变量。
-    let output = Command::new(&program)
+    let child = Command::new(&program)
+        .env("TEMP", &task.path).env("TMP", &task.path)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1")
         .args(&args)
         // 开发版退化成 `python engine.py` 时，python 是控制台程序，
         // 从 GUI 父进程启动会**闪一下黑框**；引擎 exe 走这条也一并挡掉。
         .creation_flags(0x0800_0000)
-        .output();
+        .spawn();
 
+    // 通过匿名管道传递要求，不出现在命令行、相邻目录或持久日志中。
+    let output = child.and_then(|mut child| {
+        let write_result = child.stdin.take().unwrap().write_all(options.to_string().as_bytes());
+        let output = child.wait_with_output()?;
+        write_result?;
+        Ok(output)
+    });
     match output {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout).to_string();
             match serde_json::from_str::<ValidateResult>(&stdout) {
                 Ok(r) => r,
-                Err(_) => failed(format!(
-                    "校验程序输出解析失败: {}",
-                    stdout.lines().last().unwrap_or("")
-                )),
+                Err(_) => failed("校验程序没有返回有效结果，请检查引擎版本。".into()),
             }
         }
         Err(e) => failed(format!("无法运行校验程序: {}", e)),
@@ -607,7 +622,7 @@ fn pick_input_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
     let p = app
         .dialog()
         .file()
-        .add_filter("Excel 文件", &["xlsx"])
+        .add_filter("Excel 文件", &["xlsx", "xlsm"])
         .blocking_pick_file();
     Ok(p.and_then(|fp| fp.as_path().map(|pb| pb.to_string_lossy().to_string())))
 }
@@ -640,7 +655,7 @@ fn open_url(url: String) -> Result<(), String> {
     //    URL 协议处理器：参数**不做命令行二次解析**，没有这个洞。
     //    （不能用 explorer：它按路径处理 URL，边界情况多。）
     if !(url.starts_with("https://") || url.starts_with("http://")) {
-        app_log(&format!("拒绝打开非 http(s) 链接: {}", url));
+        app_log("拒绝打开非 http(s) 链接");
         return Err("只允许打开 http / https 链接".to_string());
     }
     Command::new("rundll32")
@@ -832,22 +847,19 @@ fn hide_settings(app: tauri::AppHandle) -> Result<(), String> {
 /// 退出前把还在跑的引擎收掉。
 ///
 /// 不杀的话：用户"排课排到一半直接退出"，引擎会继续算满整整 3 分钟、白占一格 CPU，
-/// 而且它的 `_MEI` 解包目录（约 105MB）和 temp 工作目录都得等下次启动的 7 天清理
-/// 才会被扫掉。在 `RunEvent::Exit` 里统一调用，覆盖托盘退出 / 「退出」命令 /
+/// 同时清理本任务专用的解包目录。在 `RunEvent::Exit` 里统一调用，覆盖托盘退出 / 「退出」命令 /
 /// 「关闭时退出」这几条路。
 fn kill_engine_if_running() {
     let pid = match running_pid_slot().lock().ok().and_then(|g| *g) {
         Some(p) => p,
-        None => return,
+        None => return cleanup_active_task(),
     };
     app_log(&format!("退出: 终止仍在运行的引擎 PID={}", pid));
     kill_tree(pid);
     if let Ok(mut g) = running_pid_slot().lock() {
         *g = None;
     }
-    // 强杀留下的解包目录由外壳兜底：用排课前拍的快照判断"哪些是我们的"
-    // （不能按时间判断，那会误删别的 PyInstaller 程序正在用的目录）
-    cleanup_mei_current();
+    cleanup_active_task();
 }
 
 #[tauri::command]
@@ -939,7 +951,7 @@ fn get_progress() -> Option<ProgressPayload> {
 //      Python 的子进程」两个进程；只杀父进程会留下子进程继续算，所以必须
 //      taskkill /T 杀整棵树。
 //   ② 被强杀的进程没法执行自己的清理代码，%TEMP% 下的 _MEIxxxxxx 解包目录
-//      会留下来（约 105 MB）。外壳负责兜底清理（见 cleanup_mei_leftovers）。
+//      会留下来（约 105 MB）。外壳负责兜底清理（见 TaskDir）。
 
 /// 当前正在运行的引擎进程 PID（供 `cancel_scheduler` 使用）。
 fn running_pid_slot() -> &'static Mutex<Option<u32>> {
@@ -1031,82 +1043,72 @@ fn cancel_scheduler() -> Result<bool, String> {
     Ok(true)
 }
 
-/// 「当前该清理哪些 _MEI」的快照槽（见 `mei_snapshot` 的说明）。
-fn mei_snapshot_slot() -> &'static Mutex<Option<std::collections::HashSet<String>>> {
-    static SLOT: OnceLock<Mutex<Option<std::collections::HashSet<String>>>> = OnceLock::new();
+/// 每个进程都在自己的目录解包。禁止扫描或删除系统临时目录下其他程序的 _MEI。
+fn active_task() -> &'static Mutex<Option<PathBuf>> {
+    static SLOT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
-/// 列出 %TEMP% 下现有的 `_MEI*` 目录名。
-fn mei_snapshot() -> std::collections::HashSet<String> {
-    let mut set = std::collections::HashSet::new();
-    if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("_MEI") {
-                set.insert(name);
+fn cleanup_active_task() {
+    if let Some(path) = active_task().lock().ok().and_then(|mut slot| slot.take()) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+struct TaskDir {
+    path: PathBuf,
+    scheduler: bool,
+}
+
+impl TaskDir {
+    fn create(root: &Path, scheduler: bool) -> Result<Self, String> {
+        let path = root.join(generate_task_id());
+        fs::create_dir(&path).map_err(|e| format!("无法创建独立临时目录：{}", e))?;
+        if scheduler {
+            if let Ok(mut slot) = active_task().lock() {
+                *slot = Some(path.clone());
+            }
+        }
+        Ok(Self { path, scheduler })
+    }
+}
+
+impl Drop for TaskDir {
+    fn drop(&mut self) {
+        if self.scheduler {
+            if let Ok(mut slot) = active_task().lock() {
+                *slot = None;
+            }
+        }
+        if let Err(e) = fs::remove_dir_all(&self.path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                app_log("本次任务临时目录被占用，将在下次启动时重试清理");
             }
         }
     }
-    set
 }
 
-/// 清理 PyInstaller onefile 留下的解包目录（被强杀时它自己来不及清）。
-///
-/// ⚠️ 判据必须是「**本次运行之后新出现的**」，不能是「修改时间不晚于某个时刻」。
-/// 旧写法用时间窗（`mtime >= 排课开始时刻`），等于"凡是新鲜的都删"——
-/// **正在运行的其他 PyInstaller 程序的 _MEI 恰好是新鲜的，会被误删**，
-/// 而真正超过 15 分钟的历史残留反而永远清不掉（2026-10-16 审计）。
-/// 现在改成：排课前拍一张快照，跑完只删快照里没有的那些。
-fn cleanup_mei_leftovers(snapshot: &std::collections::HashSet<String>) {
-    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
-        return;
+/// 使用独占创建保护已有课表，也保护碰巧名为 result.xlsx 的输入。
+fn copy_result(src: &Path, out: &Path, name: &str, task_id: &str) -> std::io::Result<PathBuf> {
+    let mut input = fs::File::open(src)?;
+    let mut dest = out.join(name);
+    let open = |p: &Path| fs::OpenOptions::new().write(true).create_new(true).open(p);
+    let mut file = match open(&dest) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            dest = out.join(name.replacen("result", &format!("result_{}", task_id), 1));
+            open(&dest)?
+        },
+        other => other?,
     };
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if !name.starts_with("_MEI") || snapshot.contains(&name) {
-            continue;              // 不是我们的（别人在跑的、或跑之前就在的）
-        }
-        let path = e.path();
-        if path.is_dir() && fs::remove_dir_all(&path).is_ok() {
-            app_log(&format!("已清理引擎解包残留: {}", path.display()));
-        }
+    if let Err(e) = std::io::copy(&mut input, &mut file).and_then(|_| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(&dest);
+        return Err(e);
     }
+    Ok(dest)
 }
 
-/// 用**当前快照**清理；快照缺失就什么都不做（宁可留着，也不乱删别人的）。
-fn cleanup_mei_current() {
-    let snap = mei_snapshot_slot().lock().ok().and_then(|g| g.clone());
-    match snap {
-        Some(s) => cleanup_mei_leftovers(&s),
-        None => app_log("没有 _MEI 快照，跳过解包残留清理（宁可不删）"),
-    }
-}
-
-/// 排课前拍快照并放进槽里；**离开作用域时自动清空**。
-/// 清空很重要：留着过期快照，下次程序退出时会拿它去删别的程序新解包的目录。
-struct MeiSnapshotGuard;
-
-impl MeiSnapshotGuard {
-    fn set() -> Self {
-        let snap = mei_snapshot();
-        if let Ok(mut g) = mei_snapshot_slot().lock() {
-            *g = Some(snap);
-        }
-        MeiSnapshotGuard
-    }
-}
-
-impl Drop for MeiSnapshotGuard {
-    fn drop(&mut self) {
-        if let Ok(mut g) = mei_snapshot_slot().lock() {
-            *g = None;
-        }
-    }
-}
-
-/// 打开日志目录。失败时用户能自己去翻引擎日志（`<任务ID>.engine.log`），
-/// 而不是只能看着一句"排课失败"干着急。
+/// 运行日志只保留阶段、计时与数量。
 #[tauri::command]
 fn open_logs_dir() -> Result<(), String> {
     Command::new("explorer")
@@ -1293,8 +1295,7 @@ fn run_scheduler(
         message: "正在准备输入文件…".to_string(),
         elapsed_sec: 0.0,
     }));
-    app_log(&format!("输入文件: {} ({} bytes)", input_path, fs::metadata(&input_path).map(|m| m.len()).unwrap_or(0)));
-    app_log(&format!("输出目录: {}", output_dir));
+
 
     // 校验输入文件
     let input_meta = fs::metadata(&input_path).map_err(|_| "输入文件不存在，请重新选择".to_string())?;
@@ -1311,16 +1312,12 @@ fn run_scheduler(
         fs::create_dir_all(out).map_err(|_| "输出目录不存在，且无法创建".to_string())?;
     }
 
-    // ⚠️ 这里以前会把本次用的输入文件写进 config（last_input_file），下次打开程序
-    // 自动带出来并触发预检。2026-10-09 用户拍板去掉这个「记忆」：
-    // 每次打开都要自己重新选文件，选完立刻预检 —— 不希望程序记着上次读过哪份。
-    // Config 里的字段仍保留（老配置兼容），但**不再写入**，读取处也已移除。
-
-    let task_id = generate_task_id();
-    let work_dir = temp_work_dir().join(&task_id);
+    let task = TaskDir::create(&temp_work_dir(), true)?;
+    let work_dir = &task.path;
+    let task_id = work_dir.file_name().unwrap().to_string_lossy().into_owned();
     let in_dir = work_dir.join("input");
     let out_dir = work_dir.join("output");
-    app_log(&format!("任务ID: {}, 工作目录: {}", task_id, work_dir.display()));
+    app_log(&format!("任务ID: {}", task_id));
     fs::create_dir_all(&in_dir).map_err(|e| format!("创建临时目录失败: {}", e))?;
     fs::create_dir_all(&out_dir).map_err(|e| format!("创建临时目录失败: {}", e))?;
 
@@ -1331,21 +1328,15 @@ fn run_scheduler(
         .unwrap_or("xlsx");
     let dest_input = in_dir.join(format!("input.{}", ext));
     fs::copy(&input_path, &dest_input).map_err(|e| format!("复制输入文件失败: {}", e))?;
-    app_log(&format!("输入文件已复制到: {}", dest_input.display()));
+    app_log("输入文件已就绪");
 
     // 写 requirements.txt（用户特殊要求 + 额外硬约束）
     let cfg = load_config();
-    let extra = &cfg.hard_limits.extra_constraints;
-    let full_requirements = if extra.trim().is_empty() {
-        requirements
-    } else {
-        format!("{}\n\n=== 额外硬约束 ===\n{}", requirements, extra)
-    };
+    let full_requirements = combined_requirements(&requirements, &cfg.hard_limits.extra_constraints);
     fs::write(in_dir.join("requirements.txt"), full_requirements)
         .map_err(|e| format!("写入要求文件失败: {}", e))?;
 
-    // 写 hard_limits.json
-    let cfg = load_config();
+    // 整个任务使用同一份配置快照。
     app_log(&format!("solver配置: max_time={}s, candidate_k={}, num_plans={}",
         cfg.hard_limits.solver.max_time_seconds,
         cfg.hard_limits.solver.teacher_candidate_k,
@@ -1366,9 +1357,8 @@ fn run_scheduler(
             e
         }
     })?;
-    app_log(&format!("引擎路径: {}", program));
-    app_log(&format!("引擎参数: {:?} {:?} {:?} {:?}", extra_args, in_dir, out_dir, task_id));
     let mut cmd = Command::new(&program);
+    cmd.env("TEMP", work_dir).env("TMP", work_dir);
     cmd.args(&extra_args);
     // 同 validate_input：外壳没有控制台，引擎 stdout 会退回 ANSI 代码页，
     // 日志里的中文就成了乱码。这里强制 UTF-8。
@@ -1386,9 +1376,6 @@ fn run_scheduler(
     // 引擎起来后把 PID 登记出去，前端点「取消排课」时 cancel_scheduler 才找得到它。
     // （取消标记已在函数入口清过，这里不再清 —— 那正是"假取消"的成因。）
     let start_time = Instant::now();
-    // 拍一张 %TEMP%\_MEI* 快照并占用槽位（离开函数时自动清空）：
-    // 跑完只清"这次新冒出来的"解包目录，不误伤别人
-    let _mei_guard = MeiSnapshotGuard::set();
     let mut child = cmd.spawn().map_err(|e| format!("启动排课引擎失败: {}", e))?;
     let pid = child.id();
     if let Ok(mut g) = running_pid_slot().lock() {
@@ -1401,34 +1388,21 @@ fn run_scheduler(
     //   ① 逐行解析「阶段N/5」「方案 i/N」，用 scheduler-progress 事件推给前端；
     //   ② 顺带消掉一个隐患 —— 输出量超过管道缓冲区（Windows 约 4–64KB）时，
     //      子进程会阻塞在写操作上，而外壳正在 try_wait 里干等，双方一起卡住。
-    let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-
     let stdout_handle = child.stdout.take().map(|pipe| {
-        let buf = Arc::clone(&stdout_buf);
         std::thread::spawn(move || {
-            for chunk in BufReader::new(pipe).split(b'\n') {
-                let Ok(bytes) = chunk else { break };
-                let mut line = bytes;
-                line.push(b'\n');
-                if let Some(p) = parse_engine_progress(&String::from_utf8_lossy(&line)) {
+            for bytes in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
+                if let Some(p) = parse_engine_progress(&String::from_utf8_lossy(&bytes)) {
                     set_progress(Some(p));
-                }
-                if let Ok(mut b) = buf.lock() {
-                    b.extend_from_slice(&line);
                 }
             }
         })
     });
-
     let stderr_handle = child.stderr.take().map(|mut pipe| {
-        let buf = Arc::clone(&stderr_buf);
         std::thread::spawn(move || {
-            let mut v = Vec::new();
-            let _ = pipe.read_to_end(&mut v);
-            if let Ok(mut b) = buf.lock() {
-                b.extend_from_slice(&v);
-            }
+            let mut bytes = Vec::new();
+            let _ = pipe.by_ref().take(8192).read_to_end(&mut bytes);
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            bytes
         })
     });
 
@@ -1493,23 +1467,9 @@ fn run_scheduler(
     if let Some(h) = stdout_handle {
         let _ = h.join();
     }
-    if let Some(h) = stderr_handle {
-        let _ = h.join();
-    }
-    let stdout = stdout_buf.lock().map(|b| b.clone()).unwrap_or_default();
-    let stderr = stderr_buf.lock().map(|b| b.clone()).unwrap_or_default();
-
-    if !stdout.is_empty() {
-        app_log(&format!("=== 引擎stdout ===\n{}", String::from_utf8_lossy(&stdout)));
-    }
-    if !stderr.is_empty() {
-        app_log(&format!("=== 引擎stderr ===\n{}", String::from_utf8_lossy(&stderr)));
-    }
+    let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
     if cancelled {
-        // 用户主动取消：不算失败，也不必保留引擎日志（那是留给异常排查用的）。
-        cleanup_mei_current();
-        let _ = fs::remove_dir_all(&work_dir);
         return Ok(SchedulerResult {
             code: 2,
             message: "已取消排课。可以修改条件后重新开始。".to_string(),
@@ -1521,10 +1481,6 @@ fn run_scheduler(
     }
 
     if timed_out {
-        // 超时同样是强杀，也会留下 _MEI 解包目录
-        cleanup_mei_current();
-        preserve_engine_log(&out_dir, &task_id);
-        let _ = fs::remove_dir_all(&work_dir);
         return Ok(SchedulerResult {
             code: 2,
             message: "排课引擎运行超时（超过 10 分钟），已自动终止。请减少班级或课程数量后重试".to_string(),
@@ -1540,16 +1496,15 @@ fn run_scheduler(
     app_log(&format!("status.json 存在: {}", status_path.exists()));
     let result = if status_path.exists() {
         let s = fs::read_to_string(&status_path).map_err(|e| format!("读取排课结果失败: {}", e))?;
-        app_log(&format!("status.json 内容:\n{}", s));
         let raw: serde_json::Value =
             serde_json::from_str(&s).map_err(|_| "排课结果格式错误，请重试".to_string())?;
         let code = raw.get("code").and_then(|v| v.as_i64()).unwrap_or(2) as i32;
-        let message = raw
+        let mut message = raw
             .get("message")
             .and_then(|v| v.as_str())
             .unwrap_or("排课完成")
             .to_string();
-        app_log(&format!("结果: code={}, message={}", code, message));
+        app_log(&format!("结果: code={}", code));
         let mut warnings: Vec<String> = raw
             .get("warnings")
             .and_then(|v| v.as_array())
@@ -1588,26 +1543,24 @@ fn run_scheduler(
                 ("result.pdf", &mut output_pdf),
             ] {
                 let src = out_dir.join(src_name);
-                if src.exists() {
-                    let dst = user_out.join(src_name);
-                    // ⚠️ 以前是 `if fs::copy(..).is_ok()` —— 失败被**静默吞掉**。
-                    //    最常见的触发场景：上一次的 result.xlsx 还开在 Excel/WPS 里，
-                    //    Windows 锁着文件 → 复制失败 → 外壳照样返回"排课完成"，
-                    //    结果卡片却少一块，用户完全看不到原因（2026-10-16 审计）。
-                    match fs::copy(&src, &dst) {
-                        Ok(_) => *field = Some(dst.to_string_lossy().to_string()),
-                        Err(e) => {
-                            app_log(&format!("复制 {} 到输出目录失败: {}", src_name, e));
-                            warnings.push(format!(
-                                "结果文件「{}」没能复制到输出目录（{}）。\
-                                 常见原因：这个文件正被 Excel / WPS 打开着。\
-                                 请关闭它之后重新点一次「开始排课」；\
-                                 本次的课表也仍留在程序临时目录里，没有丢。",
-                                src_name, e
-                            ));
+                match copy_result(&src, user_out, src_name, &task_id) {
+                    Ok(dst) => *field = Some(dst.to_string_lossy().into_owned()),
+                    Err(e) => {
+                        // 只抢救成品，不保留输入、要求和日志。
+                        let recovery = temp_work_dir().with_file_name("recovered").join(&task_id);
+                        if src.is_file() && fs::create_dir_all(&recovery).is_ok()
+                            && fs::rename(&src, recovery.join(src_name)).is_ok() {
+                            *field = Some(recovery.join(src_name).to_string_lossy().into_owned());
+                            warnings.push(format!("输出目录写入失败，{} 已另存到本机 {}，请移到所需目录。", src_name, recovery.display()));
+                        } else {
+                            warnings.push(format!("未能保存 {}（{}），请检查输出目录权限和磁盘空间。", src_name, e));
                         }
                     }
                 }
+            }
+            if output_xlsx.is_none() && output_pdf.is_none() {
+                code = 2;
+                message = "课表未能保存，请更换可写的输出目录。".to_string();
             }
             // 有警告就让 code 变成 1（与引擎自己的口径一致：0=完全成功，1=有警告）
             if code == 0 && !warnings.is_empty() {
@@ -1650,13 +1603,6 @@ fn run_scheduler(
         }
     };
 
-    // code=0（完全成功无警告）不必留存；有警告或失败都留一份引擎日志，便于事后追溯。
-    if result.code != 0 {
-        preserve_engine_log(&out_dir, &task_id);
-    }
-
-    let _ = fs::remove_dir_all(&work_dir);
-
     Ok(result)
 }
 
@@ -1666,20 +1612,14 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            // 启动时清理 7 天前的临时任务目录
+            // 清理非正常关机留下的本应用任务目录
             cleanup_old_temp_dirs();
 
             // 启动事件写进日志：以后遇到"刚打开就不对劲"这类问题，日志里至少有个起点；
             // 顺便把引擎解析结果记下来 —— 装完打不开最常见的原因就是找不到引擎。
             app_log(&format!("=== 应用启动 v{} ===", env!("CARGO_PKG_VERSION")));
-            app_log(&format!("配置文件: {}", config_path().display()));
-            match build_engine_command(app.handle()) {
-                Ok((program, args)) => app_log(&format!(
-                    "排课引擎: {}{}",
-                    program,
-                    args.first().map(|a| format!(" + {}", a)).unwrap_or_default()
-                )),
-                Err(e) => app_log(&format!("⚠ 未找到排课引擎: {}", e)),
+            if build_engine_command(app.handle()).is_err() {
+                app_log("未找到排课引擎");
             }
 
             // 恢复主窗口大小和位置
@@ -1816,6 +1756,38 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_work_and_non_overwriting_results() {
+        let outer = TaskDir::create(&std::env::temp_dir(), false).unwrap();
+        let other = outer.path.join("_MEI_other");
+        fs::create_dir(&other).unwrap();
+        let output = outer.path.join("result.xlsx");
+        fs::write(&output, "existing").unwrap();
+        let tmp;
+        {
+            let task = TaskDir::create(&outer.path, false).unwrap();
+            tmp = task.path.clone();
+            assert!(is_task_dir(tmp.file_name().unwrap().to_str().unwrap()));
+            assert!(!is_task_dir("_MEI_other"));
+            let input = tmp.join("input.xlsx");
+            fs::write(&input, "synthetic").unwrap();
+            let dest = copy_result(&input, &outer.path, "result.xlsx", "test").unwrap();
+            assert_eq!(fs::read_to_string(dest).unwrap(), "synthetic");
+            assert_eq!(fs::read_to_string(&output).unwrap(), "existing");
+        }
+        assert!(!tmp.exists());
+        assert!(other.is_dir());
+    }
+
+    #[test]
+    fn legacy_solver_and_requirement_merging() {
+        let s: SolverConfig = serde_json::from_str("{}").unwrap();
+        assert!(s.fast_mode);
+        assert_eq!(s.workers, 4);
+        assert_eq!(combined_requirements("A", "B"), "A\n\nB");
+        assert_eq!(combined_requirements("", " B "), "B");
+    }
 
     /// 进度解析必须认准引擎真实输出的这几种行（格式见 engine/scheduler/solver/solve.py）。
     #[test]

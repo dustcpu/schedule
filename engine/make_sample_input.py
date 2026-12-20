@@ -36,7 +36,7 @@ STANDARDS = [
 ELECTIVES = ["物化生", "物化地", "政史地", "史地生"]
 
 
-def build(path: str, n_classes: int = 4) -> None:
+def build(path: str, n_classes: int = 4, *, template: bool = False, walk: bool = False) -> None:
     wb = Workbook()
 
     # ---- 教师 ----
@@ -83,11 +83,54 @@ def build(path: str, n_classes: int = 4) -> None:
         if total > 40:
             raise SystemExit(f"班级 C{i + 1:02d} 周课时合计 {total} 超过 40，请调低课时标准")
 
+    if template or walk:
+        # 随程序交付的工作簿从零生成，不复制任何历史文件、作者元数据或隐藏内容。
+        from openpyxl.comments import Comment
+        from openpyxl.styles import Alignment, Font, PatternFill
+        wb.properties.creator = "排课助手"
+        for name, header in (
+            ("任课安排", ["教师ID", "班级ID", "学科"]),
+            ("走班时间", ["独立时间ID", "周次数", "连排节数", "参与班级"]),
+            ("走班教学班", ["教学班ID", "独立时间", "学科", "来源班级", "人数", "教室", "任课教师"]),
+        ):
+            wb.create_sheet(name).append(header)
+        if walk:
+            if n_classes != 4:
+                raise ValueError("走班演示使用 4 个行政班")
+            wb["走班时间"].append(["W01", 4, 1, "C01,C02"])
+            wb["走班教学班"].append(["G01", "W01", "化学", "C01", 20, "R01", "T08"])
+            wb["走班教学班"].append([None, None, None, "C02", 18])
+        for sheet in wb:
+            sheet.freeze_panes = "B2"
+            sheet.sheet_view.showGridLines = True
+            sheet.row_dimensions[1].height = 28
+            sheet.sheet_properties.tabColor = "146C69" if sheet.max_row > 1 else "4974AA"
+            for c in sheet[1]:
+                sheet.column_dimensions[c.column_letter].width = 21
+                c.fill = PatternFill("solid", fgColor=sheet.sheet_properties.tabColor.rgb)
+                c.font = Font(name="微软雅黑", size=11, color="FFFFFF", bold=True)
+                c.alignment = Alignment(horizontal="center", vertical="center")
+            for i in range(2, sheet.max_row + 1):
+                sheet.row_dimensions[i].height = 21
+                for c in sheet[i]:
+                    c.alignment = Alignment(horizontal="center", vertical="center")
+                    if i % 2 == 0:
+                        c.fill = PatternFill("solid", fgColor="EAF4F3")
+        for sheet, cell, note in (
+            ("教师", "A1", "前 3 张工作表为虚构示例。正式排课请替换示例行，保留首行。教师编号不可重复。"),
+            ("班级", "D1", "建议使用教师ID。开启班主任教本班时，请核对其任教学科和班级课时。"),
+            ("课时标准", "C1", "语文、数学、英语等必修科目按本列课时排课。每周课时须为非负整数。"),
+            ("课时标准", "E1", "周一到周五填 1 到 5。语数英按软件设置，其他科目须取消仅语数英允许连堂。"),
+            ("任课安排", "A1", "可留空。例：T01、C01、语文，分别填在 A、B、C 列。"),
+            ("走班时间", "A1", "可留空。例：W01、4、1、C01,C02。独立时间ID须与走班教学班一致。"),
+            ("走班教学班", "A1", "可留空。例：G01、W01、化学、C01、20、R01、T08。每个来源班级填一行。"),
+        ):
+            wb[sheet][cell].comment = Comment(note, "排课助手")
     wb.save(path)
-    print(f"已生成 {path}（{n_classes} 个班，{len(teacher_ids)} 位教师，未含「任课安排」）")
+    print(f"已生成 {path}（{n_classes} 个班，{len(teacher_ids)} 位教师，未指定常规任课）")
 
 
 if __name__ == "__main__":
     out = sys.argv[1] if len(sys.argv) > 1 else "sample_input.xlsx"
-    n = int(sys.argv[2]) if len(sys.argv) > 2 else 4
-    build(out, n)
+    n = int(sys.argv[2]) if len(sys.argv) > 2 and not sys.argv[2].startswith("--") else 4
+    build(out, n, template="--template" in sys.argv, walk="--walk" in sys.argv)

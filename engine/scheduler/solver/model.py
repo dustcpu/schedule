@@ -230,7 +230,7 @@ def build_model(p: Problem) -> ModelBundle:
     n_per = cfg.schedule.periods_per_day
 
     # ---------- 学科 / 课时 / 教师 索引 ----------
-    subjects_by_class: Dict[str, List[str]] = {}
+    subjects_by_class: Dict[str, List[str]] = {ci.id: [] for ci in p.classes}
     req: Dict[Tuple[str, str], int] = {}
     teacher_of: Dict[Tuple[str, str], Any] = {}
     block_len_of: Dict[Tuple[str, str], int] = {}
@@ -304,25 +304,27 @@ def build_model(p: Problem) -> ModelBundle:
             vs.append(v)
         model.AddExactlyOne(vs)
 
-    # z = x AND y 的线性化：z<=x, z<=y, z>=x+y-1
-    # ★ 第三条绝对不可省：少了它 z 可以恒取 0，下面的 AddAtMostOne 会空转，
-    #   教师冲突被绕过且不报错。
+    # 每门课只选一个 y。由 sum(z) == x 且 z -> y 可得每个 z == x AND y。
+    # 单候选直接复用 x，避免按班级、科目、节次重复创建变量。
     z: Dict[Tuple[str, str, str, int, int], Any] = {}
     zs_by_slot: Dict[Tuple[str, int, int], List[Any]] = {}
     zs_by_td: Dict[Tuple[str, int], List[Any]] = {}
     for (cid, s), cands in cand_of.items():
-        for t in cands:
-            yv = y[(cid, s, t)]
-            for d in days:
-                for per in periods:
-                    xv = x[(cid, s, d, per)]
-                    zv = model.NewBoolVar(f"z_{cid}_{s}_{t}_{d}_{per}")
-                    model.Add(zv <= xv)
-                    model.Add(zv <= yv)
-                    model.Add(zv >= xv + yv - 1)
-                    z[(cid, s, t, d, per)] = zv
+        for d in days:
+            for per in periods:
+                xv = x[cid, s, d, per]
+                terms = []
+                for t in cands:
+                    zv = xv
+                    if len(cands) > 1:
+                        zv = model.NewBoolVar("")
+                        model.AddImplication(zv, y[cid, s, t])
+                        terms.append(zv)
+                    z[cid, s, t, d, per] = zv
                     zs_by_slot.setdefault((t, d, per), []).append(zv)
                     zs_by_td.setdefault((t, d), []).append(zv)
+                if terms:
+                    model.Add(sum(terms) == xv)
 
     for (_t, _d, _per), lst in zs_by_slot.items():
         model.AddAtMostOne(lst)      # 同一教师同一天同一节最多带 1 个班
@@ -436,7 +438,7 @@ def build_model(p: Problem) -> ModelBundle:
             continue
         max_start = n_per - blen + 1
         candidates = [p0 for p0 in range(1, max_start + 1)]
-        allowed = [p0 for p0 in candidates if p0 in consec.allow_start_periods] or candidates
+        allowed = [p0 for p0 in candidates if not consec.allow_start_periods or p0 in consec.allow_start_periods]
 
         B: Dict[int, Any] = {}
         for p0 in allowed:
@@ -452,7 +454,7 @@ def build_model(p: Problem) -> ModelBundle:
         for per in periods:
             covering = [B[p0] for p0 in allowed if p0 <= per <= p0 + blen - 1]
             if covering:
-                model.Add(x[(cid, s, day, per)] <= sum(covering))
+                model.Add(x[(cid, s, day, per)] == sum(covering))
             else:
                 model.Add(x[(cid, s, day, per)] == 0)
 
@@ -490,7 +492,7 @@ def build_model(p: Problem) -> ModelBundle:
         other_days = [d for d in days if d != desig]
         if not other_days:
             continue
-        rest = req[(cid, s)] - blen
+        rest = req[(cid, s)] - blen * max(1, consec.blocks_per_day)
         cap = max(1, math.ceil(rest / len(other_days)))
         if cap > 1:
             warnings.append(
@@ -501,7 +503,7 @@ def build_model(p: Problem) -> ModelBundle:
         for d in other_days:
             model.Add(sum(x[(cid, s, d, per)] for per in periods) <= cap)
 
-    # ---------- H35 教师上午课要多于下午课（2026-10-11，Irene 反馈）----------
+    # ---------- H35 教师上午课要多于下午课（2026-10-11，教务 反馈）----------
     # 诉求：老师们想早点下班。一周里每位**有课**的教师，上午（1~morning_periods）
     # 的课时数必须严格多于下午的课时数。
     #   · 只对有候选课（能进入 y/z）的教师生效；体育/艺术/班会/研究性学习/校本课
@@ -524,7 +526,7 @@ def build_model(p: Problem) -> ModelBundle:
             "「教师上午课要多于下午课」未生效：本次排课没有启用教师分配决策")
 
     # ---------- H36 同一天同一科至多 cap 节（消除"大天窗"，2026-10-11）----------
-    # Irene 反馈：一天里同一科排两节、中间却隔好几节（如第 2、7 节）不能出现。
+    # 教务 反馈：一天里同一科排两节、中间却隔好几节（如第 2、7 节）不能出现。
     # 非连堂科目（物化生政史地、术科等）本来就是 4~5 节/周，一天一节正好铺开；
     # 语数英交给 H5 / H5c（连堂日照旧 2 节、其余天 1 节），这里不重复管。
     # cap 按周课时推算，保证永远数得过来：cap = ceil(周课时 / 5)。
@@ -546,6 +548,18 @@ def build_model(p: Problem) -> ModelBundle:
     # 可行性预检（全员禁连堂、锁定超上限等）在阶段2 validate.py 已秒级拒绝。
     for sc in getattr(p, "structured", None) or []:
         pairs = cand_pairs_of_t.get(sc.teacher, []) if sc.teacher else []
+        if sc.type in ("teacher_unavailable", "teacher_no_double_day"):
+            slots = {tc.slot for tc in p.teaching_classes if tc.teacher_id == sc.teacher}
+            if sc.type == "teacher_no_double_day":
+                slots &= {slot.id for slot in p.walk_slots if slot.block > 1}
+            for sid in slots:
+                for d in sc.days:
+                    for per in sc.periods or periods:
+                        if (sid, d, per) in gd_:
+                            model.Add(gd_[sid, d, per] == 0)
+            if slots and not pairs:
+                warnings.append(f"走班约束已生效：{sc.describe(p)}")
+                continue
         if sc.type in ("teacher_unavailable", "teacher_no_double_day",
                        "teacher_max_classes") and not pairs:
             warnings.append(
@@ -587,19 +601,10 @@ def build_model(p: Problem) -> ModelBundle:
                     f"（候选已收缩、该教师无相关课程，或连堂不落在禁日）")
 
         elif sc.type == "class_unavailable":
-            # 班级禁排格：所有学科置 0，格子由自习填充（H1 仍保证每格恰好一门）
-            subs = [s for s in subjects_by_class.get(sc.class_id, [])
-                    if s != SELF_STUDY]
-            if not subs:
-                warnings.append(
-                    f"结构化约束未生效：{sc.describe(p)}（该班级没有普通课程）")
-                continue
-            ds = sc.days or []
-            ps = sc.periods or list(periods)
-            for d in ds:
-                for per in ps:
-                    for s in subs:
-                        model.Add(x[(sc.class_id, s, d, per)] == 0)
+            # 直接指定自习，H1 同时排除常规课和走班。
+            for d in sc.days:
+                for per in sc.periods or periods:
+                    model.Add(x[sc.class_id, SELF_STUDY, d, per] == 1)
             warnings.append(f"结构化约束已生效：{sc.describe(p)}")
 
         elif sc.type == "teacher_max_classes":
@@ -623,7 +628,7 @@ def build_model(p: Problem) -> ModelBundle:
         "arts_afternoon": SoftGroup("arts_afternoon"),
         "no_stack": SoftGroup("no_stack"),
         "teacher_week_balance": SoftGroup("teacher_week_balance"),
-        # 2026-10-11 新增：教师尽量带相邻班（Irene 反馈）
+        # 2026-10-11 新增：教师尽量带相邻班（教务 反馈）
         "teacher_adjacent": SoftGroup("teacher_adjacent"),
     }
     w = cfg.soft
@@ -741,7 +746,7 @@ def build_model(p: Problem) -> ModelBundle:
         model.Add(span >= wmax - wmin)
         soft_terms["teacher_week_balance"].exprs.append(span)
 
-    # ---------- 新增：教师尽量带相邻班（软约束，2026-10-11 Irene 反馈）----------
+    # ---------- 新增：教师尽量带相邻班（软约束，2026-10-11 教务 反馈）----------
     # 背景：一位老师通常带 2 个班。带相邻两个班时，"同一教师同一天同一节最多带
     # 1 个班"（H3）天然把两个班的连堂挤到不同时段，课表上就不会再出现
     # 「三个连着的班连堂撞在同一时间」；而且老师换教室也更近。
@@ -769,14 +774,18 @@ def build_model(p: Problem) -> ModelBundle:
                 continue
             hi = model.NewIntVar(0, n_rank, f"chigh_{t}")
             lo = model.NewIntVar(0, n_rank, f"clow_{t}")
+            selected = []
             for cid, pairs_c in per_class.items():
                 v = model.NewBoolVar(f"ct_{t}_{cid}")
                 model.AddMaxEquality(v, [y[(c, s, t)] for (c, s) in pairs_c])
+                selected.append(v)
                 r = rank_of.get(cid, 0)
                 model.Add(hi >= r * v)
                 model.Add(lo <= r + n_rank * (1 - v))
-            soft_terms["teacher_adjacent"].exprs.append(
-                hi - lo - (len(per_class) - 1))
+            # 未带班时惩罚也应为零，不能靠让教师闲置赚取负分。
+            gap = model.NewIntVar(0, n_rank, f"cgap_{t}")
+            model.Add(gap >= hi - lo - sum(selected) + 1)
+            soft_terms["teacher_adjacent"].exprs.append(gap)
 
     # 热启动：把贪心得到的预期分配作为 hint，保证加 y 后的解不比改造前差。
     # hint 是模型属性，对后续各权重档位的 Solve 都生效。

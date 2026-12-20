@@ -40,8 +40,7 @@ def note(ok, msg):
 
 def make_input(tag, mutate=None):
     """复制合成输入到临时目录，可选地改一改；返回工作目录。"""
-    d = os.path.join(tempfile.gettempdir(), "paike_feature_" + tag)
-    shutil.rmtree(d, ignore_errors=True)
+    d = tempfile.mkdtemp(prefix="paike_feature_" + tag)
     inp = os.path.join(d, "input")
     out = os.path.join(d, "output")
     os.makedirs(inp)
@@ -228,11 +227,7 @@ print("-" * 78)
 
 def _on_homeroom(inp, hl):
     hl["classes"] = {"homeroom_must_teach_own": True}
-    # ⚠️ 合成数据的「班主任」列是 T001..T025，而教师表按学科排序 → 前 13 个恰好
-    #    全是语文老师、后 12 个全是数学老师。**全班班主任都落在同一门连堂学科**时，
-    #    这条硬约束会把连堂的"两个波次"容量吃满 → 25 班规模下无解（实测 2026-10-16）。
-    #    真实学校班主任是分散在各学科的，所以这里按"跨学科分散"来造用例（下面那行）；
-    #    同科集中的边界单独记在脚本末尾的"已知边界"里，不当作失败。
+    # 分散班主任与同科集中分别检查。
     from openpyxl import load_workbook
     wb = load_workbook(os.path.join(inp, "input.xlsx"))
     ts = [r for r in wb["教师"].iter_rows(min_row=2, values_only=True) if r and r[0]]
@@ -248,29 +243,34 @@ def _on_homeroom(inp, hl):
     wb.close()
 
 
-d, inp, out = make_input("h29", _on_homeroom)
-try:
-    proc, st = run_engine(inp, out, "h29probe")
-    from openpyxl import load_workbook
-    # ⚠️ 必须从**改过的输入**读班主任（第一次写时读的是原始 SRC，于是断言全错）
-    wb = load_workbook(os.path.join(inp, "input.xlsx"), data_only=True, read_only=True)
-    rows = list(wb["班级"].iter_rows(min_row=2, values_only=True))
-    homeroom = {str(r[0]): str(r[3]).strip() for r in rows if r and r[0] and r[3]}
-    wb.close()
-    teach, _ = load_map(out, inp)
-    ok_cnt, bad = 0, []
-    for cid, tid in homeroom.items():
-        got = {t for (c, _s), t in teach.items() if c == cid}
-        if tid in got:
-            ok_cnt += 1
-        else:
-            bad.append((cid, tid))
-    note(ok_cnt > 0 and not bad,
-         "班主任都排到了本班：%d/%d 个班（未覆盖 %s）" % (ok_cnt, len(homeroom), bad[:3]))
-    note(any("班主任必须教自己带的班" in w for w in st.get("warnings", [])),
-         "引擎回显了这条开关的生效情况")
-finally:
-    shutil.rmtree(d, ignore_errors=True)
+def _concentrated(inp, hl):
+    hl["classes"] = {"homeroom_must_teach_own": True}
+
+
+for tag, mutate in [("h29", _on_homeroom), ("h29_concentrated", _concentrated)]:
+    d, inp, out = make_input(tag, mutate)
+    try:
+        proc, st = run_engine(inp, out, "h29probe")
+        from openpyxl import load_workbook
+        # ⚠️ 必须从**改过的输入**读班主任（第一次写时读的是原始 SRC，于是断言全错）
+        wb = load_workbook(os.path.join(inp, "input.xlsx"), data_only=True, read_only=True)
+        rows = list(wb["班级"].iter_rows(min_row=2, values_only=True))
+        homeroom = {str(r[0]): str(r[3]).strip() for r in rows if r and r[0] and r[3]}
+        wb.close()
+        teach, _ = load_map(out, inp)
+        ok_cnt, bad = 0, []
+        for cid, tid in homeroom.items():
+            got = {t for (c, _s), t in teach.items() if c == cid}
+            if tid in got:
+                ok_cnt += 1
+            else:
+                bad.append((cid, tid))
+        note(ok_cnt > 0 and not bad,
+             "班主任都排到了本班：%d/%d 个班（未覆盖 %s）" % (ok_cnt, len(homeroom), bad[:3]))
+        note(any("班主任必须教自己带的班" in w for w in st.get("warnings", [])),
+             "引擎回显了这条开关的生效情况")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 # ==================== 4) --validate 子命令 ====================
 print()
@@ -292,12 +292,6 @@ except Exception as e:
 # ==================== 结论 ====================
 print()
 print("=" * 78)
-print("已知边界（不当失败，但每次都会打印，免得被忘掉）：")
-print("  · 「班主任须在自己班任课」在**全部班主任都集中在同一门连堂学科**（语/数/英）"
-      "且该学科教师数刚好卡在\n    「⌈班数/2⌉」下限时，25 班规模会排不出课"
-      "（实测：13 个语文老师当班主任 → 无解；跨学科 13 个 → 正常）。\n"
-      "    引擎已在这条失败时提示「可先关掉该开关」，但根因未修。")
-print("  · tauri.conf.json 的 CSP 已开启；设置页的窗口开关走 hide_settings 命令。")
 if fails:
     print()
     print("结果：有 %d 项未通过 ❌" % len(fails))

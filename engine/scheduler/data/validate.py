@@ -15,6 +15,54 @@ def validate(p: Problem) -> List[str]:
     warnings: List[str] = []
     cfg = p.config
     grid = cfg.grid_size()
+    if not 1 <= cfg.schedule.periods_per_day <= 12:
+        raise DataError("每天节数应为 1 到 12 之间的整数")
+    if not 1 <= cfg.solver.num_plans <= 8 or cfg.solver.max_time_seconds <= 0:
+        raise DataError("请检查方案套数和单套时限")
+    if not p.courses or all(c.subject == SELF_STUDY for c in p.courses):
+        raise DataError("按当前选科和课时标准没有需要排的课程，请核对非选考周课时")
+    fixed = {}
+    for fc in cfg.fixed_classes:
+        key = fc.day, fc.period
+        if not fc.subject or fc.day not in range(1, NUM_DAYS + 1) or fc.period not in cfg.periods():
+            raise DataError(f"固定课「{fc.subject}」无效，请填写学科并选择周一至周五、第 1 至 {cfg.schedule.periods_per_day} 节")
+        if key in fixed and fixed[key] != fc.subject:
+            raise DataError(f"固定课冲突：周{fc.day} 第{fc.period}节同时设置了「{fixed[key]}」和「{fc.subject}」")
+        fixed[key] = fc.subject
+    if p.walk_enabled:
+        occupied = set()
+        if sum(s.times_per_week * s.block for s in p.walk_slots) > grid:
+            raise DataError("走班独立时间总节数超过全周可用格数，请检查周次数和连排节数")
+        for slot in p.walk_slots:
+            if slot.block > cfg.schedule.periods_per_day:
+                raise DataError(f"走班「{slot.id}」连排节数超过每天节数")
+        for tc in p.teaching_classes:
+            if not tc.slot:
+                raise DataError(f"走班教学班「{tc.id}」缺少独立时间")
+            if tc.teacher_id:
+                t = p.teachers.get(tc.teacher_id)
+                if t is None or t.subject != tc.subject:
+                    raise DataError(f"走班教学班「{tc.id}」的任课教师未登记或任教学科不符，请填写对应教师ID")
+            elif tc.subject not in NO_TEACHER_SUBJECTS:
+                warnings.append(f"走班教学班「{tc.id}」未指定任课教师，无法检查教师冲突")
+            for label, value in (("教师", tc.teacher_id), ("教室", tc.classroom)):
+                if not value:
+                    continue
+                key = tc.slot, label, value
+                if key in occupied:
+                    raise DataError(f"独立时间「{tc.slot}」有多个教学班使用同一{label}，请调整走班安排")
+                occupied.add(key)
+    for c in p.courses:
+        if c.is_walk:
+            continue
+        n_fixed = sum(s == c.subject for s in fixed.values())
+        if n_fixed > c.weekly:
+            raise DataError(f"班级 {c.class_id} 的「{c.subject}」固定了 {n_fixed} 节，超过周课时 {c.weekly}")
+        if c.block_len > 1 and cfg.consecutive.day_of(c.subject) is not None:
+            if cfg.consecutive.day_of(c.subject) not in range(1, NUM_DAYS + 1):
+                raise DataError(f"「{c.subject}」的连堂日须为周一到周五")
+            if c.block_len > cfg.schedule.periods_per_day:
+                raise DataError(f"「{c.subject}」连堂节数超过每天节数")
 
     # 1) 每班周课时总额不得超过可用格数
     # ⚠️ 走班课（is_walk）由走班格承载：既不计入常规课时，对应走班格也要从可用格数
@@ -31,16 +79,14 @@ def validate(p: Problem) -> List[str]:
                 f"{extra}{cfg.schedule.periods_per_day} 节 × {NUM_DAYS} 天），请减少课时"
             )
         if total < avail:
-            warnings.append(
-                f"班级 {ci.id} 周课时 {total} 少于 {avail}，剩余 {avail - total} 节将作为自习"
-            )
+            raise DataError(f"班级 {ci.id} 还缺 {avail - total} 节，请补足课时或开启自习自动补齐")
 
     # 2) 候选教师是否登记 + 空候选是否致命
     # 改造后 teacher_id 可能为空（候选 >1 人），必须遍历候选集；
     # 且空候选会导致建模时不建 y 变量 → 教师冲突约束静默失效，属致命。
     cand_of: Dict[str, set] = {}
     for c in p.courses:
-        if c.subject in NO_TEACHER_SUBJECTS:
+        if c.subject in NO_TEACHER_SUBJECTS or c.is_walk:
             continue
         cands = list(c.teacher_candidates or ([] if not c.teacher_id else [c.teacher_id]))
         if not cands:
@@ -56,7 +102,7 @@ def validate(p: Problem) -> List[str]:
     missing = sorted({t for s in cand_of.values() for t in s if t not in p.teachers})
     if missing:
         show = "、".join(missing[:5]) + ("…" if len(missing) > 5 else "")
-        warnings.append(f"有 {len(missing)} 位教师ID 未在「教师」sheet 登记：{show}")
+        raise DataError(f"有 {len(missing)} 位教师ID 未在「教师」sheet 登记：{show}")
 
     # 2b) 容量可行性：某学科总课时超出候选教师总承载则必然无解
     demand_by_subject: Dict[str, int] = {}
@@ -91,7 +137,7 @@ def validate(p: Problem) -> List[str]:
 
     # 3) 连堂学科课时是否够排
     for c in p.courses:
-        if c.block_len > 0:
+        if c.block_len > 1 and not c.is_walk:
             need = c.block_len * max(1, cfg.consecutive.blocks_per_day)
             if c.weekly < need:
                 raise DataError(
@@ -111,21 +157,40 @@ def validate(p: Problem) -> List[str]:
     #     才返回 UNKNOWN，提示语还是"建议减少方案套数"——用户会照着错的方向改。
     #     所以在这里提前秒级判定，直接说清楚缺几位教师。
     consec = cfg.consecutive
-    n_pos = len(consec.allow_start_periods) or 1
+    forced_blocks = {}
     block_classes: Dict[str, set] = {}
     for c in p.courses:
-        if c.block_len <= 1 or c.subject in NO_TEACHER_SUBJECTS:
+        if c.is_walk or c.block_len <= 1 or c.subject in NO_TEACHER_SUBJECTS:
             continue
         if consec.day_of(c.subject) is None:
             continue  # 不在连堂规则内，H5 会按普通课时处理
         block_classes.setdefault(c.subject, set()).add(c.class_id)
 
+        if len(c.teacher_candidates) == 1:
+            forced_blocks.setdefault((c.subject, c.teacher_candidates[0]), []).append(c.class_id)
+
     for subj, cids in sorted(block_classes.items()):
+        blen = next(c.block_len for c in p.courses if c.subject == subj and c.block_len > 1)
+        starts = [i for i in cfg.periods() if i + blen <= cfg.schedule.periods_per_day + 1
+                  and (not consec.allow_start_periods or i in consec.allow_start_periods)]
+        # 同一教师的连堂块不可重叠。按起始节贪心取等长的不相交区间。
+        n_pos, end = 0, 0
+        for start in starts:
+            if start > end:
+                n_pos += 1
+                end = start + blen - 1
+        if n_pos < max(1, consec.blocks_per_day):
+            raise DataError(f"「{subj}」没有足够的可用连堂时段，请调整每天节数或连堂起始节次")
+        for (subject, tid), ids in forced_blocks.items():
+            if subject == subj and len(ids) * max(1, consec.blocks_per_day) > n_pos:
+                hint = "，或关闭班主任必须教本班的开关" if cfg.homeroom_must_teach_own else ""
+                raise DataError(f"「{subj}」教师 {tid} 被固定到 {len(ids)} 个班（{'、'.join(ids[:5])}），"
+                                f"连堂日只有 {n_pos} 个不重叠时段。请调整任课安排或增加时段{hint}。")
         n_block = len(cids) * max(1, consec.blocks_per_day)
         need_teachers = math.ceil(n_block / n_pos)
         have = len(cand_of.get(subj, ()))
         if have < need_teachers:
-            starts = "、".join(f"第{p}节" for p in consec.allow_start_periods)
+            starts = "、".join(f"第{p}节" for p in starts)
             raise DataError(
                 f"学科「{subj}」有 {len(cids)} 个班要排连堂，而连堂块只能从 {starts} 开始"
                 f"（共 {n_pos} 个位置），因此至少需要 {need_teachers} 位「{subj}」教师"
@@ -160,6 +225,22 @@ def validate(p: Problem) -> List[str]:
 
     # 7) 结构化约束的可行性预检：必然无解的组合在这里秒级拒绝，
     #    不让用户等满求解时限才看到一句"约束互相冲突"（同 §3c 的设计动机）。
+    unavailable = {}
+    for sc in p.structured or []:
+        if sc.type != "class_unavailable":
+            continue
+        cells = unavailable.setdefault(sc.class_id, set())
+        for d in sc.days:
+            for per in sc.periods or cfg.periods():
+                if fixed.get((d, per), SELF_STUDY) != SELF_STUDY and any(
+                        c.class_id == sc.class_id and c.subject == fixed[d, per] and not c.is_walk
+                        for c in p.courses):
+                    raise DataError(f"班级 {sc.class_id} 周{d} 第{per}节禁排与固定课「{fixed[d, per]}」冲突")
+                cells.add((d, per))
+    for cid, cells in unavailable.items():
+        study = sum(c.weekly for c in p.courses if c.class_id == cid and c.subject == SELF_STUDY)
+        if len(cells) > study:
+            raise DataError(f"班级 {cid} 有 {len(cells)} 节禁排，但自习只有 {study} 节，请减少禁排或调整课时")
     # 7a) 教师连堂禁日：把所有禁日约束合并，某门连堂课的候选被禁光 → 致命
     double_banned: Dict[Tuple[str, str, int], set] = {}
     for sc in p.structured or []:
@@ -197,25 +278,30 @@ def validate(p: Problem) -> List[str]:
             continue
         subj = p.teachers[sc.teacher].subject
         courses_of_s = [c for c in p.courses
-                        if c.subject == subj and c.block_len > 1]
+                        if c.subject == subj and c.block_len > 1 and not c.is_walk]
         if not courses_of_s:
             continue
         dday = consec.day_of(subj)
+        if dday is None or sc.teacher not in cand_of.get(subj, ()):
+            continue
         other = [d for d in range(1, NUM_DAYS + 1) if d != dday]
         forced = all(
+            c.weekly > c.block_len * max(1, consec.blocks_per_day) and
             (c.weekly - c.block_len * max(1, consec.blocks_per_day)) % len(other) == 0
             for c in courses_of_s)
-        if not (forced and (dday in sc.days or any(d in sc.days for d in other))):
+        if not (dday in sc.days or (forced and any(d in sc.days for d in other))):
             continue
         cids = {c.class_id for c in courses_of_s}
+        if not consec.allow_start_periods:
+            continue
         need = math.ceil(len(cids) * max(1, consec.blocks_per_day)
-                         / (len(consec.allow_start_periods) or 1))
+                         / len(consec.allow_start_periods))
         eff_removed.setdefault(subj, set()).add(sc.teacher)
         have = len(cand_of.get(subj, ())) - len(eff_removed[subj])
         if have < need:
             raise DataError(
                 f"教师 {p.teacher_name(sc.teacher)}（{sc.teacher}）整周内有整天不可用，"
-                f"而「{subj}」的课在非连堂日被强制每天排 1 节，他实际上无法再任教该学科；"
+                f"与「{subj}」的必排日期冲突，无法再任教该学科；"
                 f"扣除后「{subj}」只剩 {have} 位可用教师，"
                 f"但连堂至少需要 {need} 位。请调整不可用要求或增加该学科教师"
             )
@@ -239,14 +325,6 @@ def validate(p: Problem) -> List[str]:
                 f"教师 {p.teacher_name(sc.teacher)}（{sc.teacher}）被设为全周不可用，"
                 f"但他有显式指定的课程，必然无解。"
                 f"请缩小不可用范围或取消该教师的指定"
-            )
-        # 7d) 班级禁排格要有自习可填（H1 要求每格恰好一门课）
-        if (sc.type == "class_unavailable" and not cfg.solver.self_study_fill
-                and not any(c.subject == SELF_STUDY and c.class_id == sc.class_id
-                            for c in p.courses)):
-            warnings.append(
-                f"班级 {sc.class_id} 的禁排格没有自习课可填（且未开启自习自动补齐），"
-                f"可能导致无解"
             )
 
     return warnings

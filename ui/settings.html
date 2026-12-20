@@ -46,7 +46,24 @@
     </section>
 
     <section class="card">
-      <div class="step">硬限制预设条件（教务老师可查看/修改）</div>
+      <div class="step">排课设置</div>
+      <div class="hl-group">
+        <h3>速度与资源</h3>
+        <div class="hl-grid">
+          <div class="hl-field">
+            <label for="solver-mode">求解方式</label>
+            <select id="solver-mode"><option value="fast">快速排课（默认）</option><option value="joint">教师与时段联合求解</option></select>
+          </div>
+          <div class="hl-field"><label for="solver-workers">最多使用线程数</label>
+            <select id="solver-workers"><option value="1">1</option><option value="2">2（低占用）</option><option value="4">4（默认）</option><option value="8">8</option></select>
+          </div>
+          <div class="hl-field"><label for="solver-plans">目标方案数（3 至 8 套）</label>
+            <input type="number" id="solver-plans" min="3" max="8" required></div>
+          <div class="hl-field"><label for="solver-seconds">每套最多用时（秒）</label>
+            <input type="number" id="solver-seconds" min="5" max="420" required></div>
+        </div>
+        <p style="font-size:12px;color:#555;line-height:1.6">快速模式优先固定一组均衡任课，无法排出时自动联合求解。想比较不同任课分配时，可选择联合求解。全部方案共用 7 分钟求解时间。</p>
+      </div>
 
       <div class="hl-group">
         <h3>时间安排</h3>
@@ -57,9 +74,9 @@
           <div class="hl-field"><label>上午结束</label><input type="time" id="hl-am-end"></div>
           <div class="hl-field"><label>下午开始</label><input type="time" id="hl-pm-start"></div>
           <div class="hl-field"><label>下午结束</label><input type="time" id="hl-pm-end"></div>
-          <div class="hl-field"><label>大课间（第几节后）</label><input type="number" id="hl-long-after" min="1" max="8"></div>
+          <div class="hl-field"><label>大课间（第几节后）</label><input type="number" id="hl-long-after" min="1" max="12"></div>
           <div class="hl-field"><label>大课间时长（分钟）</label><input type="number" id="hl-long-min" min="10" max="60"></div>
-          <div class="hl-field"><label>眼保健操（第几节后）</label><input type="number" id="hl-eye-after" min="1" max="8"></div>
+          <div class="hl-field"><label>眼保健操（第几节后）</label><input type="number" id="hl-eye-after" min="1" max="12"></div>
           <div class="hl-field"><label>眼保健操时长（分钟）</label><input type="number" id="hl-eye-min" min="5" max="30"></div>
           <div class="hl-field"><label>默认课间（分钟）</label><input type="number" id="hl-break-min" min="5" max="30"></div>
         </div>
@@ -123,7 +140,7 @@
         <div class="hl-field" style="margin-top:8px;">
           <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
             <input type="checkbox" id="hl-only-core" style="width:auto;">
-            <span>仅语数英允许连堂（其他学科连堂节数强制为0）</span>
+            <span>仅语数英允许连堂。取消勾选后，其他学科按表中「连堂日」排课。</span>
           </label>
         </div>
       </div>
@@ -131,8 +148,8 @@
       <div class="hl-group">
         <h3>额外硬约束</h3>
         <div class="hl-field">
-          <label>其他约定好的硬约束（可选，会传给排课引擎）</label>
-          <textarea id="hl-extra-constraints" placeholder="例如：&#10;· 高三年级不排连堂课&#10;· 体育老师每周最多12节课&#10;· 周三下午全体教师教研活动" style="width:100%;min-height:80px;border:1px solid #d1d5db;border-radius:6px;padding:8px;font-size:13px;font-family:inherit;resize:vertical;"></textarea>
+          <label>常用要求（保存在本机设置中，请勿填写真实姓名或个人信息）</label>
+          <textarea id="hl-extra-constraints" placeholder="使用编号指定任课，例如 T30教C05英语。也可填写书写规范中的 JSON。"" style="width:100%;min-height:80px;border:1px solid #d1d5db;border-radius:6px;padding:8px;font-size:13px;font-family:inherit;resize:vertical;"></textarea>
         </div>
       </div>
     </section>
@@ -140,7 +157,7 @@
     <section class="card">
       <div class="step">关于</div>
       <div class="about">
-        <p><strong>排课助手</strong> <span id="app-version">v0.1.15</span></p>
+        <p><strong>排课助手</strong> <span id="app-version">v0.1.16</span></p>
         <p>作者：Dust.</p>
         <p>本程序平时不联网、不上传任何数据；只有你点「检查更新」时，才会向仓库查一次版本号。</p>
         <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
@@ -184,7 +201,7 @@
     function renderFixedList() {
       const list = $('fixed-list');
       list.innerHTML = '';
-      const days = ['','周一','周二','周三','周四','周五','周六','周日'];
+      const days = ['','周一','周二','周三','周四','周五'];
       cfg.hard_limits.fixed_classes.forEach((fc, idx) => {
         const row = document.createElement('div');
         row.className = 'fixed-row';
@@ -192,7 +209,7 @@
           <select data-idx="${idx}" data-f="day">
             ${days.map((d,i)=>`<option value="${i}" ${fc.day==i?'selected':''}>${d||'选'}</option>`).join('')}
           </select>
-          <input type="number" data-idx="${idx}" data-f="period" value="${esc(fc.period)}" min="1" max="8" placeholder="节次">
+          <input type="number" data-idx="${idx}" data-f="period" value="${esc(fc.period)}" min="1" max="12" placeholder="节次">
           <input type="text" data-idx="${idx}" data-f="subject" value="${esc(fc.subject)}" placeholder="科目">
           <input type="text" data-idx="${idx}" data-f="note" value="${esc(fc.note)}" placeholder="备注">
           <button class="small-btn" data-del="${idx}">删</button>
@@ -217,6 +234,22 @@
           save();
         };
       });
+    }
+
+    function fillSolver() {
+      const s = cfg.hard_limits.solver;
+      $('solver-mode').value = s.fast_mode === false ? 'joint' : 'fast';
+      $('solver-plans').value = s.num_plans || 3;
+      $('solver-seconds').value = s.max_time_seconds || 60;
+      $('solver-workers').value = String(s.workers || 4);
+    }
+
+    function collectSolver() {
+      const s = cfg.hard_limits.solver;
+      s.fast_mode = $('solver-mode').value === 'fast';
+      s.num_plans = +$('solver-plans').value;
+      s.max_time_seconds = +$('solver-seconds').value;
+      s.workers = +$('solver-workers').value || 4;
     }
 
     function fillSchedule() {
@@ -303,6 +336,7 @@
       document.querySelector(
         `input[name="close-behavior"][value="${cfg.close_to_tray ? 'tray' : 'quit'}"]`
       ).checked = true;
+      fillSolver();
       fillSchedule();
       renderFixedList();
       fillClasses();
@@ -310,7 +344,15 @@
       fillExtra();
     }
 
+    window.addEventListener('focus', () => load().catch(e => logErr('读取设置', e)));
+
     async function save() {
+      const invalid = document.querySelector('input:invalid');
+      if (invalid) {
+        invalid.reportValidity();
+        return false;
+      }
+      collectSolver();
       collectSchedule();
       collectClasses();
       collectConsec();
@@ -320,6 +362,7 @@
       ).value === 'tray';
       try {
         await invoke('set_config', { config: cfg });
+        return true;
       } catch (e) {
         logErr('保存设置', e);
         $('update-result').textContent = '设置没能保存：' + e + '（详情见日志文件夹）';
@@ -340,16 +383,13 @@
     });
 
     // 所有硬限制输入变化时自动保存
-    ['hl-periods','hl-period-min','hl-am-start','hl-am-end','hl-pm-start','hl-pm-end',
+    ['solver-mode','solver-workers','solver-plans','solver-seconds','hl-periods','hl-period-min','hl-am-start','hl-am-end','hl-pm-start','hl-pm-end',
      'hl-long-after','hl-long-min','hl-eye-after','hl-eye-min','hl-break-min',
      'hl-total','hl-policy','hl-arts-start','hl-arts-end','hl-sci-start','hl-sci-end',
      'hl-homeroom-own',
      'hl-math-day','hl-chinese-day','hl-english-day','hl-consec-rule',
      'hl-only-core','hl-extra-constraints'].forEach(id => {
       $(id).onchange = save;
-      if (id === 'hl-extra-constraints') {
-        $(id).addEventListener('input', save);
-      }
     });
 
     $('btn-add-fixed').onclick = () => {
@@ -397,7 +437,7 @@
     };
 
     $('btn-back').onclick = async () => {
-      await save();
+      if (!await save()) return;
       await invoke('show_main');
       await invoke('hide_settings');
     };

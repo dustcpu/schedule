@@ -49,9 +49,7 @@ HL = {
                           "2.教师T30所教授的班级其中一个必须是C05"),
 }
 
-BASE = os.path.join(tempfile.gettempdir(), "paike_full_smoke")
-if os.path.exists(BASE):
-    shutil.rmtree(BASE)
+BASE = tempfile.mkdtemp(prefix="paike_full_smoke_")
 inp, out = os.path.join(BASE, "input"), os.path.join(BASE, "output")
 os.makedirs(inp)
 os.makedirs(out)
@@ -63,7 +61,7 @@ with open(os.path.join(inp, "hard_limits.json"), "w", encoding="utf-8") as f:
 
 # 引擎：优先用打包好的 exe（和用户实际跑的一致），没有就用源码
 exe = os.path.join(ENGINE_DIR, "dist", "engine.exe")
-if os.path.exists(exe):
+if os.path.exists(exe) and "--source" not in sys.argv:
     cmd = [exe]
     label = "打包引擎 " + exe
 else:
@@ -86,7 +84,7 @@ print(f"  >>> code={d['code']}  方案数={len(d['plans'])}  engine_version={d.g
 print("  >>> warnings:")
 for w in d["warnings"]:
     print("       · " + w)
-ok1 = (d["code"] in (0, 1)) and len(d["plans"]) >= 1
+ok1 = (d["code"] in (0, 1)) and len(d["plans"]) == HL["solver"]["num_plans"]
 print(f"\n  {'✔' if ok1 else '✘'} 排课{'成功' if ok1 else '失败'}")
 
 print()
@@ -145,7 +143,10 @@ print(f"  课表格子：普通课 {n_subj} 个（单行学科）｜走班格 {n
       f"带换行的普通格 {bad_cell} 个（应为 0）")
 print(f"  任课表 sheet: {sheets}｜学科列 {len(asg_subjects)} 门｜班级行 {n_class_rows}｜"
       f"已填教师 {n_teacher} 处｜免教师学科被塞教师 {no_t_in_asg} 处（应为 0）")
-ok3 = (bad_cell == 0 and n_subj > 0 and asg is not None and bool(sheets)
+pdf = os.path.join(out, "result.pdf")
+with open(pdf, "rb") as f:
+    pdf_ok = f.read(5) == b"%PDF-" and os.path.getsize(pdf) > 1000
+ok3 = (pdf_ok and len(sheets) == len(d["plans"]) and bad_cell == 0 and n_subj > 0 and asg is not None and bool(sheets)
        and n_class_rows > 0 and n_teacher > 0 and no_t_in_asg == 0)
 print(f"  {'✔' if ok3 else '✘'} 课表格式与任课表")
 

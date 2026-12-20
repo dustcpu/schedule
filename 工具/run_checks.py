@@ -15,10 +15,13 @@
   5) 高风险功能：走班 / 结构化约束 / H29 班主任 / --validate  （feature_probe，2026-10-16 新增）
   6) 恶意 xlsx / XSS：载荷不能触发脚本，转义与白名单在位     （check_xss，2026-10-16 新增）
   7) --full：25 班完整排课 + verify_hard 校验交付文件
+  8) 模板、异常输入、求解回退、导出与打包引擎管道预检
+  9) 前端预检缓存、提示词与求解选项（需要 Node.js）
 """
 import io
 import os
 import subprocess
+import shutil
 import sys
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
@@ -46,7 +49,11 @@ def run_script(title, path, args=(), expect=(), forbid=("Traceback", "ValueError
         results.append((title, False, "脚本不存在: " + path))
         print("  ✘ 脚本不存在:", path)
         return
-    p = subprocess.run([sys.executable, path, *args], capture_output=True,
+    runner = shutil.which("node") if path.endswith(".mjs") else sys.executable
+    if not runner:
+        results.append((title, False, "需要 Node.js 运行界面检查"))
+        return
+    p = subprocess.run([runner, path, *args], capture_output=True,
                        text=True, encoding="utf-8", errors="replace",
                        env=dict(os.environ, PYTHONIOENCODING="utf-8"),
                        cwd=os.path.dirname(path) or ".")
@@ -130,6 +137,18 @@ if FULL:
 else:
     print("\n（提示：要跑约 4 分钟的完整冒烟，请执行：python run_checks.py --full）")
 
+run_script(
+    "8) 校验一致性、隐私隔离、导出和快速模式回退",
+    os.path.join(HERE, "regression.py"),
+    expect=["回归测试通过"],
+)
+
+run_script(
+    "9) 界面交互、预检缓存、提示词隔离与设置",
+    os.path.join(HERE, "ui_regression.mjs"),
+    expect=["UI regression passed"],
+)
+
 # ---- 汇总 ----
 print("\n" + "=" * 78)
 print("结果汇总")
@@ -140,5 +159,5 @@ for title, passed, why in results:
     print(f"  {mark} {title}" + ("" if passed else f"   ← {why}"))
     ok = ok and passed
 print("-" * 78)
-print("全部通过 ✅" if ok else "有失败项 ❌ —— 把上面的输出发给技术支持即可")
+print("全部通过 ✅" if ok else "有失败项 ❌ 请在本机检查错误，勿外发含个人信息的日志")
 sys.exit(0 if ok else 1)
