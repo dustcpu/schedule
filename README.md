@@ -1,6 +1,6 @@
 # 排课助手
 
-> 版本 v0.1.16
+> 版本 v0.1.17
 > 作者：Dust.
 > 技术栈：Tauri 2（Rust + 原生 HTML/CSS/JS）+ Python 排课引擎（OR-Tools CP-SAT）
 
@@ -10,6 +10,8 @@
 
 ## 功能特性
 
+- **本机添加要求**支持指定任课、教师不排课、班级固定课、班级自习、带班上限和教师不排连堂。支持与文字和 JSON 一起检查。
+- **分班与走班**支持按班覆盖课时、免教师课程与自习隔周交替、部分学生留班、并入其他行政班和紧接时段。详见[填表说明](engine/input_template.md)和[使用说明](docs/本机使用说明.md)。
 - **输入文件预检**：选完 Excel 立刻检查格式与字段，有什么问题在点「开始排课」之前就告诉你
 - **快速排课**默认最多使用 4 个求解线程。先试用一组负载均衡的任课安排。排不出时，自动在剩余预算内同时搜索任课与时段。
 - **多解输出**可设定 3 至 8 套目标，默认 3 套。可行方案不足时会注明原因。每套带评分及特点说明。
@@ -28,7 +30,13 @@
 
 ### 下载安装
 
-从 [Releases](https://github.com/dustcpu/schedule/releases) 下载最新安装包，双击安装即可。
+从 [GitHub Releases](https://github.com/dustcpu/schedule/releases/latest) 下载 Windows x64 版本。
+
+- 安装版请运行文件名以 `x64-setup.exe` 结尾的安装包。
+- 便携版请将 `portable.zip` 完整解压，双击「排课助手.exe」。保留同目录下的 resources 文件夹。可用「示例/留班与并入-4班.xlsx」试排。
+- 两个版本都包含引擎，无需另下 engine。可用 SHA256 清单校验下载文件。
+
+排课和取消按钮固定在窗口底部。排完后页面会显示结果文件，点击「打开所在文件夹」即可找到本次导出的 Excel 和 PDF。
 
 ### 开发模式
 
@@ -238,7 +246,7 @@ status.json（code / message / plans / warnings，plans 含每套方案的评分
 - **算法同学**：按 [docs/接口协议.md](./docs/接口协议.md)（调用约定）+ [docs/排课约束目录.md](./docs/排课约束目录.md)（约束规格）实现 `engine/`，参考 `engine/reference/ly398565721/` 的 CP-SAT 建模
 - **UI 同学**：改 `ui/` 目录的 HTML/CSS，或 `src-tauri/src/main.rs`
 - 提交前请用 `engine/test_input_25_new/` 跑一次完整测试，确认方案生成且无硬约束违反
-  可用 `python 工具/run_checks.py --full` 检查源码、打包引擎及实际导出文件。界面测试需要 Node.js。
+  可用 `python 工具/run_checks.py --full` 检查源码、打包引擎及实际导出文件。界面测试需要 Node.js，A3 打印检查需要 PyMuPDF。
 
 ### ⚠️ 改了引擎源码？必须重新打包，否则前端**毫无变化**
 
