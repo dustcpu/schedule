@@ -150,6 +150,10 @@ fn default_num_plans() -> i32 { 3 }
 #[derive(Serialize, Deserialize, Clone)]
 struct ScheduleRule {
     periods_per_day: i32,
+    #[serde(default = "default_morning_periods")]
+    morning_periods: i32,
+    #[serde(default = "default_true")]
+    sports_activity: bool,
     period_minutes: i32,
     morning_start: String,
     morning_end: String,
@@ -191,6 +195,8 @@ struct ClassRule {
 #[derive(Serialize, Deserialize, Clone)]
 struct ConsecutiveRule {
     subjects: Vec<String>,
+    #[serde(default = "default_starts")]
+    allow_start_periods: Vec<i32>,
     math_day: i32,
     chinese_day: i32,
     english_day: i32,
@@ -201,6 +207,8 @@ struct ConsecutiveRule {
 }
 
 fn default_true() -> bool { true }
+fn default_morning_periods() -> i32 { 5 }
+fn default_starts() -> Vec<i32> { vec![1, 4] }
 
 impl Default for Config {
     fn default() -> Self {
@@ -210,6 +218,8 @@ impl Default for Config {
             hard_limits: HardLimits {
                 schedule: ScheduleRule {
                     periods_per_day: 8,
+                    morning_periods: default_morning_periods(),
+                    sports_activity: true,
                     period_minutes: 40,
                     morning_start: "08:00".to_string(),
                     morning_end: "12:20".to_string(),
@@ -251,6 +261,7 @@ impl Default for Config {
                     homeroom_must_teach_own: false,
                 },
                 consecutive: ConsecutiveRule {
+                    allow_start_periods: default_starts(),
                     subjects: vec!["语文".to_string(), "数学".to_string(), "英语".to_string()],
                     math_day: 2,
                     chinese_day: 3,
@@ -482,6 +493,40 @@ fn save_window_state_from(win: &tauri::WebviewWindow) {
         height: size.height,
     });
     let _ = save_config(&cfg);
+}
+
+// 历史配置和当前配置都记录外框。Tauri 的 set_size 接收客户区大小。
+fn restore_window_state(win: &tauri::WebviewWindow, ws: WindowState) -> tauri::Result<()> {
+    let scale = win.scale_factor()?;
+    let outer = win.outer_size()?.to_logical::<u32>(scale);
+    let inner = win.inner_size()?.to_logical::<u32>(scale);
+    let frame_w = outer.width.saturating_sub(inner.width);
+    let frame_h = outer.height.saturating_sub(inner.height);
+    let monitors = win.available_monitors()?;
+    // 按保存的窗口中心找原显示器。外接屏已断开时退回当前屏幕。
+    let center_x = ws.x as f64 + ws.width as f64 / 2.0;
+    let center_y = ws.y as f64 + ws.height as f64 / 2.0;
+    let current = win.current_monitor()?;
+    let monitor = monitors.iter().find(|m| {
+        let origin = m.position().to_logical::<f64>(m.scale_factor());
+        let size = m.size().to_logical::<f64>(m.scale_factor());
+        (origin.x..origin.x + size.width).contains(&center_x)
+            && (origin.y..origin.y + size.height).contains(&center_y)
+    }).or(current.as_ref());
+    if let Some(m) = monitor {
+        let area = m.work_area();
+        let pos = area.position.to_logical::<i32>(m.scale_factor());
+        let size = area.size.to_logical::<u32>(m.scale_factor());
+        let width = ws.width.min(size.width);
+        let height = ws.height.min(size.height);
+        let x = ws.x.clamp(pos.x, pos.x + (size.width - width) as i32);
+        let y = ws.y.clamp(pos.y, pos.y + (size.height - height) as i32);
+        win.set_position(tauri::LogicalPosition::new(x, y))?;
+        win.set_size(tauri::LogicalSize::new(
+            width.saturating_sub(frame_w), height.saturating_sub(frame_h),
+        ))?;
+    }
+    Ok(())
 }
 
 /// 拖动窗口时 Resized/Moved 每帧都会触发，这里限制最小写入间隔，别把磁盘写爆。
@@ -1625,8 +1670,7 @@ fn main() {
             // 恢复主窗口大小和位置
             if let Some(main) = app.get_webview_window("main") {
                 if let Some(ws) = load_config().window_state {
-                    let _ = main.set_size(tauri::LogicalSize::new(ws.width, ws.height));
-                    let _ = main.set_position(tauri::LogicalPosition::new(ws.x, ws.y));
+                    let _ = restore_window_state(&main, ws);
                 }
             }
 

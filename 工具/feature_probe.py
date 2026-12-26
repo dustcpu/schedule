@@ -59,7 +59,16 @@ def run_engine(inp, out, tag):
                        cwd=ENGINE, capture_output=True, text=True, encoding="utf-8",
                        errors="replace", env=dict(os.environ, PYTHONIOENCODING="utf-8"))
     st_path = os.path.join(out, "status.json")
-    st = json.load(open(st_path, encoding="utf-8")) if os.path.exists(st_path) else {}
+    st = {}
+    if os.path.isfile(st_path):
+        with open(st_path, encoding="utf-8") as f:
+            st = json.load(f)
+    if (p.returncode or st.get("code") not in (0, 1) or not st.get("plans")
+            or not os.path.isfile(os.path.join(out, "result.xlsx"))):
+        print(f"  ✘ {tag} 未生成有效课表。进程退出码 {p.returncode}，引擎状态 {st.get('code')}")
+        print(st.get("message", "引擎未返回说明"), *st.get("warnings", []), sep="\n")
+        print(p.stdout[-1600:], p.stderr[-800:])
+        sys.exit(1)
     return p, st
 
 

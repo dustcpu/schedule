@@ -109,6 +109,7 @@ def _build_walk_here(p: Problem, model, days, periods, n_per):
 
     # H30：g[(独立时间, 天, 起始节)] = 走班从这一节开始，连排 block 节
     g: Dict[Key, Any] = {}
+    noon = p.config.schedule.morning_periods
     for s in p.walk_slots:
         block = max(1, int(s.block))
         last = n_per - block + 1
@@ -119,7 +120,7 @@ def _build_walk_here(p: Problem, model, days, periods, n_per):
         vs = []
         for d in days:
             for per in periods:
-                if per > last:
+                if per > last or per <= noon < per + block - 1 or (s.follows and per == noon + 1):
                     continue
                 v = model.NewBoolVar(f"g_{s.id}_{d}_{per}")
                 g[(s.id, d, per)] = v
@@ -128,6 +129,21 @@ def _build_walk_here(p: Problem, model, days, periods, n_per):
             warn.append(f"独立时间「{s.id}」没有可落位的节次，已忽略该独立时间。")
             continue
         model.Add(sum(vs) == max(1, int(s.times_per_week)))
+        for day, start in s.starts:
+            model.Add(g[s.id, day, start] == 1)
+        if not s.starts:
+            for d in days:
+                model.Add(sum(g[s.id, d, k] for k in periods if (s.id, d, k) in g)
+                          <= math.ceil(s.times_per_week / NUM_DAYS))
+
+    # 相接的两个独立时间可有不同的教学班、教室和任课教师。
+    lengths = {s.id: s.block for s in p.walk_slots}
+    for s in p.walk_slots:
+        if s.follows:
+            for d in days:
+                for k in periods:
+                    after = k + lengths[s.follows]
+                    model.Add(g.get((s.follows, d, k), 0) == g.get((s.id, d, after), 0))
 
     # 覆盖指示 gd：某独立时间在某一节是否在上课（由"起始 + 连排"展开）
     gd: Dict[Key, Any] = {}
@@ -157,12 +173,23 @@ def _build_walk_here(p: Problem, model, days, periods, n_per):
                 if len(terms) > 1:
                     model.AddAtMostOne(terms)
 
-    # 同一格最多落一个独立时间（两个走班时段不能重叠）
-    for d in days:
-        for per in periods:
-            terms = [gd[(s.id, d, per)] for s in p.walk_slots if (s.id, d, per) in gd]
-            if len(terms) > 1:
-                model.AddAtMostOne(terms)
+    # 不同年级或分组可以并行走班，来源班、留班和接收班均不可同时参加两组。
+    resources = {}
+    regular = {s.id: s.regular for s in p.walk_slots}
+    for s in p.walk_slots:
+        for cid in s.regular:
+            resources.setdefault(("班级", cid), set()).add(s.id)
+    for tc in p.teaching_classes:
+        for cid in tc.source_classes:
+            resources.setdefault(("班级", cid), set()).add(tc.slot)
+        for kind, value in (("教师", tc.teacher_id), ("教室", tc.classroom)):
+            if value:
+                resources.setdefault((kind, value), set()).add(tc.slot)
+    for ids in resources.values():
+        if len(ids) > 1:
+            for d in days:
+                for per in periods:
+                    model.AddAtMostOne(gd[sid, d, per] for sid in sorted(ids) if (sid, d, per) in gd)
 
     # 班 → 它参与的独立时间
     slots_of_class: Dict[str, set] = {}
@@ -170,7 +197,8 @@ def _build_walk_here(p: Problem, model, days, periods, n_per):
         if not tc.slot:
             continue
         for cid in tc.source_classes:
-            slots_of_class.setdefault(cid, set()).add(tc.slot)
+            if cid not in regular[tc.slot]:
+                slots_of_class.setdefault(cid, set()).add(tc.slot)
 
     # H31：walk_here
     walk_here: Dict[Key, Any] = {}
@@ -201,6 +229,8 @@ def _add_walk_teacher(p: Problem, model, zs_by_slot, gd, days, periods) -> List[
         return warn
     seen_missing = 0
     for tc in p.teaching_classes:
+        if tc.host or (not tc.teacher_id and tc.subject in NO_TEACHER_SUBJECTS):
+            continue
         tid = tc.teacher_id
         if not tid:
             seen_missing += 1
@@ -256,6 +286,13 @@ def build_model(p: Problem) -> ModelBundle:
     # 必须在 H1 之前算出来：walk_here 要并入"每格恰好一门课"的等式。
     walk_here, gd_, g_, _wm = _build_walk_here(p, model, days, periods, n_per)
     warnings.extend(_wm)
+    # 留班及接收班仍在常规课表中，复用 x、y 和 z 对应的周课时、任课与教师冲突约束。
+    for group in p.walk_slots:
+        for cid, subject in group.regular.items():
+            for d in days:
+                for per in periods:
+                    if (group.id, d, per) in gd_:
+                        model.Add(gd_[group.id, d, per] <= x[cid, subject, d, per])
 
     # ---------- H1 每格唯一（走班格：常规课 + 走班 = 1）----------
     for cid, subs in subjects_by_class.items():
@@ -349,6 +386,7 @@ def build_model(p: Problem) -> ModelBundle:
         unavail_teachers = {sc.teacher
                             for sc in (getattr(p, "structured", None) or [])
                             if sc.type == "teacher_unavailable"}
+        linked_subjects = {subj for slot in p.walk_slots for subj in slot.regular.values()}
 
         for t, pairs in cand_pairs_of_t.items():
             ti = p.teachers.get(t)
@@ -357,7 +395,9 @@ def build_model(p: Problem) -> ModelBundle:
                 continue
             n_course = count_by_subject[s]
             n_teacher = len(pool_by_subject.get(s, ()))
-            lo = 1 if (n_course >= n_teacher and t not in unavail_teachers) else 0
+            # 留班课时与走班同步，部分教师需兼带其他班才能满足上午课时要求。
+            # 不强制每位候选都带常规班，避免把均衡分配的启发式变成假性无解。
+            lo = 1 if (n_course >= n_teacher and t not in unavail_teachers and s not in linked_subjects) else 0
             hi = math.ceil(n_course / max(1, n_teacher)) + 1
             # 显式指派可突破上界，否则会与用户意图冲突导致无解
             locked_n = sum(1 for pair in pairs if pair in locked_keys)
@@ -438,7 +478,8 @@ def build_model(p: Problem) -> ModelBundle:
             continue
         max_start = n_per - blen + 1
         candidates = [p0 for p0 in range(1, max_start + 1)]
-        allowed = [p0 for p0 in candidates if not consec.allow_start_periods or p0 in consec.allow_start_periods]
+        allowed = [p0 for p0 in candidates if not p0 <= cfg.schedule.morning_periods < p0 + blen - 1
+                   and (not consec.allow_start_periods or p0 in consec.allow_start_periods)]
 
         B: Dict[int, Any] = {}
         for p0 in allowed:
@@ -599,6 +640,10 @@ def build_model(p: Problem) -> ModelBundle:
                 warnings.append(
                     f"结构化约束未在模型层产生额外限制：{sc.describe(p)}"
                     f"（候选已收缩、该教师无相关课程，或连堂不落在禁日）")
+
+        elif sc.type == "class_fixed_subject":
+            model.Add(x[sc.class_id, sc.subject, sc.days[0], sc.periods[0]] == 1)
+            warnings.append(f"结构化约束已生效：{sc.describe(p)}")
 
         elif sc.type == "class_unavailable":
             # 直接指定自习，H1 同时排除常规课和走班。

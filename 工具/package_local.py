@@ -35,6 +35,7 @@ def package(dest):
         "resources/engine/engine.exe": engine,
         "resources/input_template.xlsx": template,
         "示例/走班示例-4班.xlsx": root / "engine/test_input_walk/input.xlsx",
+        "示例/留班与并入-4班.xlsx": root / "engine/test_input_walk/留班与并入.xlsx",
         "使用说明.txt": root / "docs/本机使用说明.md",
     }
     installer = release / "bundle" / "nsis" / setup

@@ -35,6 +35,7 @@ from scheduler.data.validate import validate
 from scheduler.export import write_xlsx, write_pdf, write_status
 from scheduler.solver.model import build_model
 from scheduler.solver.solve import solve_plans
+from verify_hard import check_plan
 
 
 # ==================== 日志 ====================
@@ -256,6 +257,17 @@ def main() -> int:
             msg = "未能生成任何可行方案。"
         elog(f"无可行方案, status={status}")
         _fail(out_dir, task_id, msg, warnings)
+        return 0
+
+    # 独立读取求解结果，避免把不满足硬约束的方案交给教务。
+    try:
+        for plan in plans:
+            errors = check_plan(problem, plan)
+            if errors:
+                _fail(out_dir, task_id, f"方案{plan.index}复核未通过，未导出课表。{errors[0]}", warnings)
+                return 0
+    except Exception as e:
+        _fail(out_dir, task_id, _crash(e, "复核课表"), warnings)
         return 0
 
     # 阶段5: 导出结果

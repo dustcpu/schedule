@@ -19,6 +19,7 @@
   结构（sheet 名 / 输出文件数）· 方案两两差异率 · 评分是否雷同 · warnings 是否重复
 """
 import json
+import re
 import os
 import sys
 from collections import defaultdict
@@ -32,7 +33,10 @@ from scheduler.solver.model import build_model
 from scheduler.solver.solve import solve_plans
 
 
-def check_plan(problem, plan) -> list:
+def check_plan(problem, plan, *, exported=False) -> list:
+    from dataclasses import replace
+    if exported:
+        plan = replace(plan, grid=dict(plan.grid))
     cfg = problem.config
     periods = cfg.periods()
     days = list(range(1, NUM_DAYS + 1))
@@ -41,11 +45,76 @@ def check_plan(problem, plan) -> list:
     # 常规校验（H2/H25）跳过它们（2026-10-09）
     # 只豁免实际参加走班的课程，不能按学科跳过其他班。
 
+    # 走班格在求解结果中为空，在交付文件中必须完整列出各个去向。
+    walk_cells = {}
+    walk_teachers = defaultdict(list)
+    walk_occupied = set()
+    assigned_classes = {}
+    assigned_rooms = set()
+    linked = {}
+    blocks = {s.id: s.block for s in problem.walk_slots}
+    for group in problem.walk_slots if problem.walk_enabled else []:
+        starts = plan.walk_at.get(group.id, [])
+        if len(starts) != group.times_per_week or (group.starts and sorted(group.starts) != sorted(starts)):
+            errs.append(f"走班 {group.id} 的次数或固定时段不符")
+        if group.follows:
+            expected = [(d, k + blocks[group.follows]) for d, k in plan.walk_at.get(group.follows, [])]
+            if sorted(starts) != sorted(expected):
+                errs.append(f"走班 {group.id} 未紧接 {group.follows}")
+        if not group.starts and any(sum(day == d for day, _ in starts) > (group.times_per_week + 4) // 5 for d in days):
+            errs.append(f"走班 {group.id} 同日次数过多")
+        for day, start in starts:
+            noon = cfg.schedule.morning_periods
+            if start <= noon < start + group.block - 1 or (group.follows and start == noon + 1):
+                errs.append(f"走班 {group.id} 跨午休")
+            for per in range(start, start + group.block):
+                if day not in days or per not in periods or (group.id, day, per) in walk_occupied:
+                    errs.append(f"走班 {group.id} 的时段越界或重叠")
+                walk_occupied.add((group.id, day, per))
+                members = set(group.regular)
+                for cid, subject in group.regular.items():
+                    linked[cid, day, per] = subject
+                for tc in problem.teaching_classes:
+                    if tc.slot != group.id:
+                        continue
+                    if tc.classroom:
+                        if (tc.classroom, day, per) in assigned_rooms:
+                            errs.append(f"走班教室冲突：{tc.classroom} 周{day}第{per}节")
+                        assigned_rooms.add((tc.classroom, day, per))
+                    for cid in tc.source_classes:
+                        members.add(cid)
+                        walk_cells.setdefault((cid, day, per), []).append(f"{tc.subject} → {tc.classroom or '走班教室'}")
+                    if tc.teacher_id:
+                        walk_teachers[tc.teacher_id, day, per].append(tc.id)
+                        for sc in problem.structured:
+                            if sc.teacher != tc.teacher_id or day not in sc.days:
+                                continue
+                            if ((sc.type == "teacher_unavailable" and (not sc.periods or per in sc.periods))
+                                    or (sc.type == "teacher_no_double_day" and group.block > 1)):
+                                errs.append(f"走班 {tc.id} 与教师要求冲突：{sc.describe(problem)}")
+                for cid in members:
+                    if assigned_classes.setdefault((cid, day, per), group.id) != group.id:
+                        errs.append(f"走班班级冲突：{cid} 周{day}第{per}节")
+    for key, subject in linked.items():
+        if key not in walk_cells and plan.grid.get(key) != subject:
+            errs.append(f"接收班同步课不符：{key} 应上{subject}")
     # H1 每格唯一且不为空
     for ci in problem.classes:
         for d in days:
             for p in periods:
-                if not plan.grid.get((ci.id, d, p)):
+                key = ci.id, d, p
+                if key in walk_cells:
+                    subject = linked.get(key)
+                    if exported:
+                        prefix = [f"{subject}（本班）"] if subject else []
+                        expected = "\n".join(prefix + walk_cells[key])
+                    else:
+                        expected = subject
+                    if plan.grid.get(key) != expected:
+                        errs.append(f"走班去向或占用错误: {ci.id} 周{d} 第{p}节")
+                    if exported and subject:
+                        plan.grid[key] = subject
+                elif not plan.grid.get(key):
                     errs.append(f"H1 空格: {ci.id} 周{d} 第{p}节")
 
     # H2 周课时
@@ -72,6 +141,7 @@ def check_plan(problem, plan) -> list:
         assign = {(c.class_id, c.subject): c.teacher_id
                   for c in problem.courses if c.teacher_id}
     slot = defaultdict(list)
+    slot.update(walk_teachers)
     for (cid, d, p), s in plan.grid.items():
         t = assign.get((cid, s))
         if t:
@@ -120,7 +190,7 @@ def check_plan(problem, plan) -> list:
         if not (1 <= fc.day <= NUM_DAYS) or fc.period not in periods:
             continue
         for ci in problem.classes:
-            declared = any(c.class_id == ci.id and c.subject == fc.subject
+            declared = any(c.class_id == ci.id and c.subject == fc.subject and not c.is_walk
                            for c in problem.courses)
             if not declared:
                 continue
@@ -145,7 +215,7 @@ def check_plan(problem, plan) -> list:
         else:
             for i in range(0, len(idx), c.block_len):
                 block = idx[i:i + c.block_len]
-                if block != list(range(block[0], block[0] + c.block_len)) or (
+                if block[0] <= cfg.schedule.morning_periods < block[-1] or block != list(range(block[0], block[0] + c.block_len)) or (
                         consec.allow_start_periods and block[0] not in consec.allow_start_periods):
                     errs.append(f"H5 连堂位置不符: {c.class_id} {c.subject} 周{day} 位置{block}")
 
@@ -197,12 +267,15 @@ def check_plan(problem, plan) -> list:
                     errs.append(
                         f"结构化约束违反: 教师{sc.teacher} 教 {c.class_id} 的"
                         f"{c.subject}（连堂固定在周{dday}），但要求该天不排连堂")
+        elif sc.type == "class_fixed_subject":
+            if plan.grid.get((sc.class_id, sc.days[0], sc.periods[0])) != sc.subject:
+                errs.append(f"班级固定课未满足：{sc.describe(problem)}")
         elif sc.type == "class_unavailable":
             ps = sc.periods or periods
             for d in sc.days:
                 for p in ps:
                     got = plan.grid.get((sc.class_id, d, p))
-                    if got and got != "自习":
+                    if got != "自习":
                         errs.append(
                             f"结构化约束违反: {sc.class_id} 周{d} 第{p}节"
                             f"排了「{got}」，但要求不排课（只允许自习）")
@@ -281,14 +354,15 @@ def load_result_grids(path, classes, periods):
 
     返回 {sheet名: {(班级标题, 天, 节): 学科}}。
 
-    2026-10-09：课表已改成「横向总表」（行 = 天 × 节，列 = 每个行政班），
-    这里同步改为按表头解析班级列；走班格取第一行（也就是那门学科），
-    这样 H1/H2 对走班科目同样成立（走班格数 == 走班课时）。
+    按表头解析班级列，保留多行走班去向供 check_plan 逐格核对。
     """
     from openpyxl import load_workbook
 
     wb = load_workbook(path, data_only=True)
     out = {}
+    # 只有单、双两行都完全一致才折算为一个课时。漏标或周次颠倒会触发 H2。
+    alternates = {ci.id: {f"{s}（{week}）\n自习（{'双' if week == '单' else '单'}）": s
+                           for s, week in ci.alternating.items()} for ci in classes}
     for sn in wb.sheetnames:
         if not sn.startswith("方案"):
             continue
@@ -299,7 +373,7 @@ def load_result_grids(path, classes, periods):
             out[sn] = grid
             continue
         head = [("" if c is None else str(c)).strip() for c in rows[0]]
-        cls_cols = [(i, head[i]) for i in range(2, len(head)) if head[i]]
+        cls_cols = [(i, head[i]) for i in range(2, min(len(head), 2 + len(classes))) if head[i]]
         cur_day = None
         for row in rows[1:]:
             vals = [("" if c is None else str(c)) for c in row]
@@ -320,14 +394,19 @@ def load_result_grids(path, classes, periods):
                 if i >= len(vals):
                     continue
                 v = vals[i].strip()
-                # 走班格是多行「学科 → 去向」，校验只认学科（取第一行）
-                grid[(title, cur_day, per)] = v.split("\n")[0].strip() if v else ""
+                cid = _resolve_cid(title, classes)
+                labels = alternates.get(cid, {})
+                if v in labels:
+                    v = labels[v]
+                elif v in labels.values():
+                    v += "（缺少单双周标记）"
+                grid[(title, cur_day, per)] = v
         out[sn] = grid
     return out
 
 
 def load_walk_sheets(path):
-    """从 result.xlsx 解析「走班表N」：{sheet名: [(教学班, 独立时间, 时段文本)]}。"""
+    """读取走班表的全部明细，以免同一时段只剩一行时仍通过校验。"""
     from openpyxl import load_workbook
     wb = load_workbook(path, data_only=True)
     out = {}
@@ -338,23 +417,58 @@ def load_walk_sheets(path):
         recs = []
         for r in rows[1:]:
             vals = [("" if c is None else str(c)).strip() for c in r]
-            if len(vals) >= 8 and vals[0]:
-                recs.append((vals[0], vals[1], vals[7]))
+            if any(vals):
+                recs.append((vals + [""] * 10)[:10])
         out[sn] = recs
+    wb.close()
     return out
 
 
-def check_walk_sheets(xlsx_path, errs):
-    """H31：同一「独立时间」下各教学班的时段必须完全一致（走班就是同时开课）。"""
+def check_walk_sheets(xlsx_path, errs, problem=None, assigns=None):
+    """核对时段、分组和教师。并入班的任课教师应与任课表一致。"""
+    from collections import Counter
+    groups = {tc.id: tc for tc in problem.teaching_classes} if problem else {}
+    names = Counter(t.name for t in problem.teachers.values()) if problem else {}
+    blocks = {s.id: s.block for s in problem.walk_slots} if problem else {}
+    by_plan = {}
     for sn, recs in load_walk_sheets(xlsx_path).items():
+        sheet = sn.replace("走班表", "方案", 1)
+        starts = by_plan[sheet] = {}
         by_slot = defaultdict(set)
-        for tcid, sid, times in recs:
+        if problem and Counter(row[0] for row in recs) != Counter(groups.keys()):
+            errs.append(f"{sn} 存在缺失、重复或未登记的教学班")
+        for tcid, sid, subject, sources, total, room, teacher, times, host, _ in recs:
             by_slot[sid].add(times)
+            if not times:
+                errs.append(f"{sn} 教学班 {tcid} 缺少上课时段")
+            tc = groups.get(tcid)
+            if not tc:
+                continue
+            expected_total = str(tc.size) if all(n for _, n in tc.sources) else ""
+            expected_sources = "、".join(f"{cid} {n or '未填'}" for cid, n in tc.sources)
+            if (sid, subject, sources, total, room, host) != (
+                    tc.slot, tc.subject, expected_sources, expected_total, tc.classroom, tc.host):
+                errs.append(f"{sn} 教学班 {tcid} 的时段编号、学科、来源、人数或去向与输入不一致")
+            tid = (assigns or {}).get(sheet, {}).get((tc.host, tc.subject)) if tc.host else tc.teacher_id
+            label = problem.teacher_name(tid) or "（未指定）"
+            if tid and names.get(label, 0) > 1:
+                label = f"{label}({tid})"
+            if teacher != label:
+                errs.append(f"{sn} 教学班 {tcid} 的任课教师与指定教师或接收班不一致")
+            for part in times.split("；"):
+                m = re.fullmatch(r"周[一二三四五] 第(\d+)(?:-(\d+))?节", part)
+                if not m or int(m[2] or m[1]) - int(m[1]) + 1 != blocks[tc.slot]:
+                    errs.append(f"{sn} 教学班 {tcid} 的时段格式或连排长度不符")
+                    break
         for sid, times in by_slot.items():
             times = {t for t in times if t}
             if len(times) > 1:
                 errs.append(
                     f"H31 独立时间「{sid}」下各教学班时段不一致（{sn}）：{sorted(times)}")
+            if times:
+                starts[sid] = [(DAYS.index(day) + 1, int(per)) for day, per in
+                               re.findall(r"(周[一二三四五]) 第(\d+)(?:-\d+)?节", sorted(times)[0])]
+    return by_plan
 
 
 def verify_xlsx(in_dir, xlsx_path):
@@ -380,7 +494,10 @@ def verify_xlsx(in_dir, xlsx_path):
     errs = []
     if not grids:
         errs.append("没有任何方案工作表")
-    check_walk_sheets(xlsx_path, errs)
+    assigns = load_result_assigns(xlsx_path, problem)
+    walk_at = check_walk_sheets(xlsx_path, errs, problem, assigns)
+    if set(walk_at) != (set(grids) if problem.walk_enabled else set()):
+        errs.append("走班表与方案表不匹配")
 
     # 1) 结构：sheet 名与 plans 对应
     plans_meta = status.get("plans", [])
@@ -398,9 +515,6 @@ def verify_xlsx(in_dir, xlsx_path):
             reg[(_resolve_cid(title, classes), d, per)] = s
         by_id[sheet] = reg
 
-    # 任课解：从「任课表N」sheet 读回（课表网格保持纯学科，教师在这里）
-    assigns = load_result_assigns(xlsx_path, problem)
-
     for sheet in sorted(by_id):
         reg = by_id[sheet]
         if sheet not in assigns:
@@ -408,8 +522,8 @@ def verify_xlsx(in_dir, xlsx_path):
         meta = next((p for p in plans_meta if f"方案{p['index']}" == sheet), {})
         plan = Plan(index=meta.get("index", 0), name=meta.get("name", sheet),
                     score=meta.get("score", 0), note=meta.get("note", ""),
-                    grid=reg, assign=assigns.get(sheet, {}))
-        e = check_plan(problem, plan)
+                    grid=reg, assign=assigns.get(sheet, {}), walk_at=walk_at.get(sheet, {}))
+        e = check_plan(problem, plan, exported=True)
         if e:
             errs.append(f"{sheet}（{plan.name}）硬约束违反 {len(e)} 处，"
                         f"例：{e[0]}")

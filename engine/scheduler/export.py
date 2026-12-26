@@ -7,6 +7,7 @@ status.json：UTF-8 无 BOM，code / message / plans / warnings。
 """
 import os
 import json
+from collections import Counter
 from typing import List, Dict, Any
 
 from openpyxl import Workbook
@@ -145,7 +146,17 @@ def _timetable_rows(plan: Plan, problem: Problem):
     cfg = problem.config
     labels = cfg.period_labels()
     classes = problem.classes
-    rows: List[List[str]] = [["周", "节"] + [ci.name or ci.id for ci in classes]]
+    # 独立走班教室在右侧附列，借用行政班的教室无需重复。
+    rooms = sorted({tc.classroom for tc in problem.teaching_classes
+                    if not tc.host and tc.classroom.startswith("走班")})
+    room_grid = {}
+    blocks = {slot.id: slot.block for slot in problem.walk_slots}
+    for tc in problem.teaching_classes:
+        if not tc.host and tc.classroom in rooms:
+            for day, start in plan.walk_at.get(tc.slot, []):
+                for k in range(blocks[tc.slot]):
+                    room_grid[tc.classroom, day, start + k] = tc.subject
+    rows: List[List[str]] = [["周", "节"] + [ci.name or ci.id for ci in classes] + rooms]
     fills: List[List[Any]] = [[None] * len(rows[0])]
     for d in range(1, NUM_DAYS + 1):
         for k, per in enumerate(cfg.periods()):
@@ -153,13 +164,22 @@ def _timetable_rows(plan: Plan, problem: Problem):
             fl: List[Any] = [None, None]
             for ci in classes:
                 txt, fill = _cell_render(plan, ci.id, d, per, problem)
+                week = ci.alternating.get(txt)
+                if week:
+                    other = "双" if week == "单" else "单"
+                    txt = f"{txt}（{week}）\n自习（{other}）"
+                    fill = "E0F2FE"
                 row.append(txt)
                 fl.append(fill)
+            for room in rooms:
+                subject = room_grid.get((room, d, per), "")
+                row.append(subject)
+                fl.append(WALK_FILL_FIRST if subject else None)
             rows.append(row)
             fills.append(fl)
-    if getattr(cfg.schedule, "sports_activity", True):
-        rows.append(["", cfg.activity_label()] + [SPORTS_ACTIVITY] * len(classes))
-        fills.append([None] * len(rows[0]))
+        if getattr(cfg.schedule, "sports_activity", True):
+            rows.append(["", cfg.activity_label()] + [SPORTS_ACTIVITY] * len(classes) + [""] * len(rooms))
+            fills.append([None] * len(rows[0]))
     return rows, fills
 
 
@@ -177,7 +197,13 @@ def _write_timetable_sheet(w, plan: Plan, problem: Problem, border) -> None:
     w.column_dimensions["A"].width = 6
     w.column_dimensions["B"].width = 20
     for j in range(3, len(rows[0]) + 1):
-        w.column_dimensions[w.cell(row=1, column=j).column_letter].width = 12
+        width = max(12, max(len(line) * 2 + 2 for row in rows for line in row[j - 1].split("\n")))
+        w.column_dimensions[w.cell(row=1, column=j).column_letter].width = min(width, 34)
+    w.sheet_properties.pageSetUpPr.fitToPage = True
+    w.page_setup.orientation = "landscape"
+    w.page_setup.paperSize = w.PAPERSIZE_A3
+    w.page_setup.fitToWidth = 1
+    w.page_setup.fitToHeight = 1
     w.freeze_panes = "C2"     # 横向滚动时锁定「周 / 节」两列
 
 
@@ -200,7 +226,7 @@ def _write_row(w, r: int, cells: List[str], border, header: bool = False,
             c.fill = PatternFill("solid", fgColor=SUBHEADER_FILL)
         elif fills and j - 1 < len(fills) and fills[j - 1]:
             c.fill = PatternFill("solid", fgColor=fills[j - 1])
-    w.row_dimensions[r].height = 30 if multiline else 18
+    w.row_dimensions[r].height = max(18, 15 * max(str(v).count("\n") + 1 for v in cells))
 
 
 def _walk_here(plan: Plan, class_id: str, d: int, per: int, problem: Problem):
@@ -210,7 +236,7 @@ def _walk_here(plan: Plan, class_id: str, d: int, per: int, problem: Problem):
     slots = {s.id: s for s in problem.walk_slots}
     for sid, starts in (getattr(plan, "walk_at", None) or {}).items():
         s = slots.get(sid)
-        if not s:
+        if not s or not any(tc.slot == sid and class_id in tc.source_classes for tc in problem.teaching_classes):
             continue
         block = max(1, int(s.block))
         for sd, sp in starts:
@@ -236,13 +262,12 @@ def _cell_render(plan: Plan, class_id: str, d: int, per: int, problem: Problem):
     - 走班格   → 多行「学科 → 去向」，并按时段第几节上色
     """
     subj = plan.grid.get((class_id, d, per), "")
-    if subj:
-        return subj, None
     w = _walk_here(plan, class_id, d, per, problem)
     if not w:
-        return "", None
+        return subj, None
     sid, _sp, k = w
-    return _walk_text(class_id, sid, problem), (WALK_FILL_FIRST if k == 0 else WALK_FILL_SECOND)
+    prefix = f"{subj}（本班）\n" if subj else ""
+    return prefix + _walk_text(class_id, sid, problem), (WALK_FILL_FIRST if k == 0 else WALK_FILL_SECOND)
 
 
 def _fmt_walk_time(plan: Plan, sid: str, problem: Problem) -> str:
@@ -259,6 +284,12 @@ def _fmt_walk_time(plan: Plan, sid: str, problem: Problem) -> str:
     return "；".join(parts)
 
 
+def _teacher_labels(problem):
+    counts = Counter(t.name for t in problem.teachers.values())
+    return {tid: f"{t.name}({tid})" if counts[t.name] > 1 else t.name
+            for tid, t in problem.teachers.items()}
+
+
 def _write_walk_sheet(wb, sheet_name: str, plan: Plan, problem: Problem, border) -> None:
     """走班明细：教学班 / 独立时间 / 学科 / 来源 / 合计 / 教室 / 教师 / 时段。
 
@@ -268,28 +299,42 @@ def _write_walk_sheet(wb, sheet_name: str, plan: Plan, problem: Problem, border)
         return
     w = wb.create_sheet(sheet_name)
     header = ["教学班", "独立时间", "学科", "来源（班级　人数）",
-              "合计人数", "教室", "任课教师", "本方案时段"]
+              "外出人数", "教室", "任课教师", "本方案时段", "并入班级", "留班安排"]
     for j, v in enumerate(header, start=1):
         c = w.cell(row=1, column=j, value=v)
         c.font = Font(bold=True)
         c.fill = PatternFill("solid", fgColor=SUBHEADER_FILL)
         c.border = border
     r = 2
+    by_id = {ci.id: ci for ci in problem.classes}
+    labels = _teacher_labels(problem)
+    regular = {s.id: s.regular for s in problem.walk_slots}
+    away = {}
     for tc in problem.teaching_classes:
-        src = "；".join(f"{(cid or '?')}　{n}" for cid, n in tc.sources)
-        vals = [tc.id, tc.slot, tc.subject, src, tc.size or "",
-                tc.classroom, problem.teacher_name(tc.teacher_id) or "（未指定）",
-                _fmt_walk_time(plan, tc.slot, problem)]
+        for cid, n in tc.sources:
+            away[tc.slot, cid] = away.get((tc.slot, cid), 0) + n
+    for tc in problem.teaching_classes:
+        src = "、".join(f"{cid} {n or '未填'}" for cid, n in tc.sources)
+        stays = []
+        for cid in tc.source_classes:
+            if cid in regular[tc.slot]:
+                count = f"{by_id[cid].size - away[tc.slot, cid]}人" if by_id[cid].size else ""
+                stays.append(f"{cid} {regular[tc.slot][cid]} {count}".strip())
+        tid = plan.assign.get((tc.host, tc.subject)) if tc.host else tc.teacher_id
+        vals = [tc.id, tc.slot, tc.subject, src, tc.size if all(n for _, n in tc.sources) else "",
+                tc.classroom, labels.get(tid, tid) or "（未指定）",
+                _fmt_walk_time(plan, tc.slot, problem), tc.host, "、".join(stays)]
         fill = WALK_FILL_FIRST
         for j, v in enumerate(vals, start=1):
             c = w.cell(row=r, column=j, value=v)
             c.border = border
             c.alignment = Alignment(horizontal="center", vertical="center",
-                                    wrap_text=(j == 4))
+                                    wrap_text=(j in (4, 8, 10)))
             if j == 1:
                 c.fill = PatternFill("solid", fgColor=fill)
         r += 1
-    widths = [16, 10, 8, 30, 10, 14, 12, 22]
+    w.freeze_panes = "B2"
+    widths = [16, 14, 12, 30, 12, 16, 16, 42, 14, 32]
     for j, wd in enumerate(widths, start=1):
         w.column_dimensions[w.cell(row=1, column=j).column_letter].width = wd
 
@@ -299,8 +344,6 @@ def _write_assign_sheet(wb, sheet_name: str, plan: Plan, problem: Problem, borde
 
     重名教师写成「姓名(T012)」，便于校验器反查教师ID。
     """
-    from collections import Counter
-
     # 需要教师的学科（按出现顺序，保持可读）
     subjects = []
     seen = set()
@@ -310,15 +353,7 @@ def _write_assign_sheet(wb, sheet_name: str, plan: Plan, problem: Problem, borde
         seen.add(c.subject)
         subjects.append(c.subject)
 
-    name_count = Counter(t.name for t in problem.teachers.values())
-
-    def _cell_text(tid):
-        if not tid:
-            return "—"
-        t = problem.teachers.get(tid)
-        if not t:
-            return tid
-        return f"{t.name}({tid})" if name_count.get(t.name, 0) > 1 else t.name
+    labels = _teacher_labels(problem)
 
     w = wb.create_sheet(sheet_name)
     header = ["班级ID", "班级名称"] + subjects
@@ -332,7 +367,7 @@ def _write_assign_sheet(wb, sheet_name: str, plan: Plan, problem: Problem, borde
         w.cell(row=ri, column=2, value=(ci.name or ci.id)).border = border
         for cj, s in enumerate(subjects, start=3):
             tid = plan.assign.get((ci.id, s))
-            c = w.cell(row=ri, column=cj, value=_cell_text(tid))
+            c = w.cell(row=ri, column=cj, value=labels.get(tid, tid) or "—")
             c.border = border
             c.alignment = Alignment(horizontal="center", vertical="center")
     w.column_dimensions["A"].width = 10
@@ -363,7 +398,12 @@ def write_pdf(path: str, task_id: str, plans: List[Plan], problem: Problem,
     story.append(Spacer(1, 6 * mm))
     story.append(Paragraph(f"任务 ID：{_esc(task_id)}", body))
     story.append(Paragraph(f"班级数：{len(problem.classes)}　　方案数：{len(plans)}", body))
-    if requirements:
+    if problem.req_coverage.get("understood"):
+        story.append(Spacer(1, 3 * mm))
+        story.append(Paragraph("本次特殊要求", body))
+        for text in problem.req_coverage["understood"]:
+            story.append(Paragraph(_esc(text), body))
+    elif requirements:
         story.append(Spacer(1, 3 * mm))
         story.append(Paragraph(f"特殊要求：{_esc(requirements[:60])}", body))
 
@@ -406,21 +446,28 @@ def write_pdf(path: str, task_id: str, plans: List[Plan], problem: Problem,
         rows, fills = _timetable_rows(p, problem)
         cell_style = ParagraphStyle("cell", fontName=font, fontSize=6.5, leading=8,
                                     alignment=1)  # TA_CENTER
-        # 走班格可能是多行文本；reportlab 的纯字符串不解析换行，转 Paragraph 才能换行
+        # 先为多去向的班级预留列宽，避免同一目的地折成两三行挤出下一页。
+        avail = doc.width - 14
+        first_two = [6 * mm, 23 * mm]
+        available = avail - sum(first_two)
+        desired = [max(pdfmetrics.stringWidth(line, font, 6.5) + 3
+                       for row in rows for line in row[j].split("\n"))
+                   for j in range(2, len(rows[0]))]
+        extra = (available - sum(desired)) / len(desired)
+        widths = [wd + extra if extra >= 0 else wd * available / sum(desired) for wd in desired]
+        widths = first_two + widths
         rendered = [
             [Paragraph(_esc(v).replace("\n", "<br/>"), cell_style)
-             if isinstance(v, str) and "\n" in v else str(v)
-             for v in row]
+             if "\n" in v or pdfmetrics.stringWidth(v, font, 6.5) + 2 > widths[j] else v
+             for j, v in enumerate(row)]
             for row in rows]
-        n_cls = len(problem.classes)
-        avail = 420 * mm - 24 * mm          # A3 横向减去左右边距
-        first_two = 6 * mm + 22 * mm        # 「周」「节」两列
-        per_cls = max((avail - first_two) / max(n_cls, 1), 8 * mm)
-        tbl = Table(rendered, colWidths=[6 * mm, 22 * mm] + [per_cls] * n_cls,
-                    repeatRows=1)
+        tbl = Table(rendered, colWidths=widths, repeatRows=1)
         cmds = [
             ("FONTNAME", (0, 0), (-1, -1), font),
             ("FONTSIZE", (0, 0), (-1, -1), 6.5),
+            ("LEADING", (0, 0), (-1, -1), 8),
+            ("LEFTPADDING", (0, 0), (-1, -1), 1),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 1),
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#" + SUBHEADER_FILL)),
             ("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
             ("ALIGN", (0, 0), (-1, -1), "CENTER"),

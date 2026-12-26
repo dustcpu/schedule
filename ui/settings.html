@@ -69,7 +69,9 @@
         <h3>时间安排</h3>
         <div class="hl-grid">
           <div class="hl-field"><label>每天节数</label><input type="number" id="hl-periods" min="1" max="12"></div>
+          <div class="hl-field"><label>上午节数</label><input type="number" id="hl-morning" min="1" max="12" required></div>
           <div class="hl-field"><label>每节时长（分钟）</label><input type="number" id="hl-period-min" min="20" max="90"></div>
+          <div class="hl-field"><label><input type="checkbox" id="hl-activity"> 每天末尾附加体育活动（不占正课）</label></div>
           <div class="hl-field"><label>上午开始</label><input type="time" id="hl-am-start"></div>
           <div class="hl-field"><label>上午结束</label><input type="time" id="hl-am-end"></div>
           <div class="hl-field"><label>下午开始</label><input type="time" id="hl-pm-start"></div>
@@ -90,6 +92,8 @@
 
       <div class="hl-group">
         <h3>班级设置</h3>
+        <p class="rule-hint">班级和选科以本次 Excel 为准。未分科的班级可留空选科，使用非选考周课时。</p>
+        <details><summary>年级备注（不影响排课）</summary>
         <div class="hl-grid">
           <div class="hl-field"><label>总班数</label><input type="number" id="hl-total" min="1" max="60"></div>
           <div class="hl-field"><label>高考政策</label><input type="text" id="hl-policy"></div>
@@ -98,6 +102,7 @@
           <div class="hl-field"><label>理科班起始</label><input type="number" id="hl-sci-start" min="1"></div>
           <div class="hl-field"><label>理科班结束</label><input type="number" id="hl-sci-end" min="1"></div>
         </div>
+        </details>
         <div class="hl-field" style="margin-top:8px;">
           <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
             <input type="checkbox" id="hl-homeroom-own" style="width:auto;">
@@ -134,7 +139,9 @@
           </div>
         </div>
         <div class="hl-field" style="margin-top:6px;">
-          <label>连堂说明</label>
+          <label>允许从第几节开始连堂（用逗号隔开，连堂不跨午休）</label>
+          <input type="text" id="hl-starts" placeholder="1,4" required pattern="\s*(?:[1-9]|1[0-2])(?:\s*[,，、]\s*(?:[1-9]|1[0-2]))*\s*">
+          <label>备注（不影响排课）</label>
           <input type="text" id="hl-consec-rule">
         </div>
         <div class="hl-field" style="margin-top:8px;">
@@ -157,7 +164,7 @@
     <section class="card">
       <div class="step">关于</div>
       <div class="about">
-        <p><strong>排课助手</strong> <span id="app-version">v0.1.16</span></p>
+        <p><strong>排课助手</strong> <span id="app-version">v0.1.17</span></p>
         <p>作者：Dust.</p>
         <p>本程序平时不联网、不上传任何数据；只有你点「检查更新」时，才会向仓库查一次版本号。</p>
         <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
@@ -255,6 +262,8 @@
     function fillSchedule() {
       const s = cfg.hard_limits.schedule;
       $('hl-periods').value = s.periods_per_day;
+      $('hl-morning').value = s.morning_periods ?? 5;
+      $('hl-activity').checked = s.sports_activity !== false;
       $('hl-period-min').value = s.period_minutes;
       $('hl-am-start').value = s.morning_start;
       $('hl-am-end').value = s.morning_end;
@@ -284,6 +293,7 @@
       $('hl-chinese-day').value = c.chinese_day;
       $('hl-english-day').value = c.english_day;
       $('hl-consec-rule').value = c.rule;
+      $('hl-starts').value = (c.allow_start_periods || [1,4]).join(',');
       $('hl-only-core').checked = c.only_core_subjects !== false;
     }
 
@@ -294,6 +304,8 @@
     function collectSchedule() {
       const s = cfg.hard_limits.schedule;
       s.periods_per_day = +$('hl-periods').value;
+      s.morning_periods = +$('hl-morning').value;
+      s.sports_activity = $('hl-activity').checked;
       s.period_minutes = +$('hl-period-min').value;
       s.morning_start = $('hl-am-start').value;
       s.morning_end = $('hl-am-end').value;
@@ -323,6 +335,7 @@
       c.chinese_day = +$('hl-chinese-day').value;
       c.english_day = +$('hl-english-day').value;
       c.rule = $('hl-consec-rule').value;
+      c.allow_start_periods = [...new Set($('hl-starts').value.split(/[,，、]/).map(Number))];
       c.only_core_subjects = $('hl-only-core').checked;
     }
 
@@ -330,8 +343,14 @@
       cfg.hard_limits.extra_constraints = $('hl-extra-constraints').value;
     }
 
+    let choosingDirectory = false;
+    let directoryRevision = 0;
     async function load() {
-      cfg = await invoke('get_config');
+      if (choosingDirectory) return;
+      const revision = directoryRevision;
+      const fresh = await invoke('get_config');
+      if (choosingDirectory || revision !== directoryRevision) return;
+      cfg = fresh;
       $('dir-name').textContent = cfg.default_output_dir || '未设置';
       document.querySelector(
         `input[name="close-behavior"][value="${cfg.close_to_tray ? 'tray' : 'quit'}"]`
@@ -370,11 +389,18 @@
     }
 
     $('btn-pick-dir').onclick = async () => {
-      const p = await invoke('pick_output_dir');
-      if (p) {
-        cfg.default_output_dir = p;
-        $('dir-name').textContent = p;
-        await save();
+      if (choosingDirectory) return;
+      choosingDirectory = true;
+      try {
+        const p = await invoke('pick_output_dir');
+        if (p) {
+          cfg.default_output_dir = p;
+          $('dir-name').textContent = p;
+          await save();
+        }
+      } finally {
+        ++directoryRevision;
+        choosingDirectory = false;
       }
     };
 
@@ -384,7 +410,7 @@
 
     // 所有硬限制输入变化时自动保存
     ['solver-mode','solver-workers','solver-plans','solver-seconds','hl-periods','hl-period-min','hl-am-start','hl-am-end','hl-pm-start','hl-pm-end',
-     'hl-long-after','hl-long-min','hl-eye-after','hl-eye-min','hl-break-min',
+     'hl-long-after','hl-long-min','hl-eye-after','hl-eye-min','hl-break-min','hl-morning','hl-activity','hl-starts',
      'hl-total','hl-policy','hl-arts-start','hl-arts-end','hl-sci-start','hl-sci-end',
      'hl-homeroom-own',
      'hl-math-day','hl-chinese-day','hl-english-day','hl-consec-rule',

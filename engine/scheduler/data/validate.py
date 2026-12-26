@@ -17,6 +17,8 @@ def validate(p: Problem) -> List[str]:
     grid = cfg.grid_size()
     if not 1 <= cfg.schedule.periods_per_day <= 12:
         raise DataError("每天节数应为 1 到 12 之间的整数")
+    if not 1 <= cfg.schedule.morning_periods <= cfg.schedule.periods_per_day:
+        raise DataError("请在设置中核对上午节数，应为正整数且不超过每天节数")
     if not 1 <= cfg.solver.num_plans <= 8 or cfg.solver.max_time_seconds <= 0:
         raise DataError("请检查方案套数和单套时限")
     if not p.courses or all(c.subject == SELF_STUDY for c in p.courses):
@@ -29,13 +31,112 @@ def validate(p: Problem) -> List[str]:
         if key in fixed and fixed[key] != fc.subject:
             raise DataError(f"固定课冲突：周{fc.day} 第{fc.period}节同时设置了「{fixed[key]}」和「{fc.subject}」")
         fixed[key] = fc.subject
+    # 年级固定课只对开设该课的班级生效。班级固定课必须有对应常规课时。
+    regular = {(c.class_id, c.subject): c for c in p.courses if not c.is_walk}
+    fixed_by_class = {ci.id: {key: s for key, s in fixed.items() if (ci.id, s) in regular}
+                      for ci in p.classes}
+    for sc in p.structured:
+        if sc.type != "class_fixed_subject":
+            continue
+        cid, subj = sc.class_id, sc.subject
+        if (cid, subj) not in regular:
+            raise DataError(f"班级 {cid} 没有「{subj}」常规课时，请核对课时标准、班级选科和走班安排")
+        key = sc.days[0], sc.periods[0]
+        prior = fixed_by_class[cid].get(key)
+        if prior and prior != subj:
+            raise DataError(f"班级 {cid} 周{key[0]} 第{key[1]}节固定课冲突：已排「{prior}」，不能再排「{subj}」。"
+                            f"若本班不开「{prior}」，请在「班级」表的「{'校本' if prior == '校本课' else prior}课时」列填 0")
+        fixed_by_class[cid][key] = subj
+    # 固定走班中的留班、接收班也使用常规任课教师。先合并，再统一核对请假与撞课。
+    for slot in p.walk_slots:
+        for cid, subj in slot.regular.items():
+            if (cid, subj) not in regular:
+                raise DataError(f"走班 {slot.id} 的 {cid} 未开设「{subj}」常规课")
+            for day, start in slot.starts:
+                for per in range(start, start + slot.block):
+                    prior = fixed_by_class[cid].setdefault((day, per), subj)
+                    if prior != subj:
+                        raise DataError(f"走班「{slot.id}」与 {cid} 的周{day}第{per}节固定课「{prior}」冲突")
+    occupied_by_teacher = {}
+    for cid, slots in fixed_by_class.items():
+        for (day, period), subj in slots.items():
+            c = regular[cid, subj]
+            if len(c.teacher_candidates) != 1:
+                continue
+            tid = c.teacher_candidates[0]
+            prev = occupied_by_teacher.setdefault((tid, day, period), cid)
+            if prev != cid:
+                raise DataError(f"周{day} 第{period}节固定课冲突：教师 {tid} 同时要教 {prev} 和 {cid}")
+            if any(sc.type == "teacher_unavailable" and sc.teacher == tid and day in sc.days
+                   and (not sc.periods or period in sc.periods) for sc in p.structured):
+                raise DataError(f"班级 {cid} 周{day} 第{period}节固定「{subj}」，但教师 {tid} 此时不可用")
     if p.walk_enabled:
         occupied = set()
-        if sum(s.times_per_week * s.block for s in p.walk_slots) > grid:
-            raise DataError("走班独立时间总节数超过全周可用格数，请检查周次数和连排节数")
+        walk_times = {}
+        sizes = {ci.id: ci.size for ci in p.classes}
+        noon = cfg.schedule.morning_periods
+        slots = {s.id: s for s in p.walk_slots}
+        linked_hours = {}
         for slot in p.walk_slots:
             if slot.block > cfg.schedule.periods_per_day:
                 raise DataError(f"走班「{slot.id}」连排节数超过每天节数")
+            length, prev = slot.block, slot
+            while prev.follows:
+                prev = slots[prev.follows]
+                length += prev.block
+            if length > max(noon, cfg.schedule.periods_per_day - noon):
+                raise DataError(f"走班「{slot.id}」需连续 {length} 节，无法排在同一个上午或下午")
+            group = [tc for tc in p.teaching_classes if tc.slot == slot.id]
+            sources = {cid for tc in group for cid in tc.source_classes}
+            actual = sources | set(slot.regular)
+            for cid, subj in slot.regular.items():
+                key = cid, subj
+                linked_hours[key] = linked_hours.get(key, 0) + slot.times_per_week * slot.block
+                if key not in regular or linked_hours[key] > regular[key].weekly:
+                    raise DataError(f"走班同步要求 {cid} 至少有 {linked_hours[key]} 节「{subj}」常规课，请核对课时")
+            if not group:
+                raise DataError(f"走班「{slot.id}」没有对应的教学班，请核对独立时间ID")
+            if slot.classes and set(slot.classes) != actual:
+                diff = "、".join(sorted(set(slot.classes) ^ actual))
+                raise DataError(f"走班「{slot.id}」的参与班级和教学班来源不一致，请核对 {diff}")
+            for cid in sorted(sources):
+                counts = [n for tc in group for source, n in tc.sources if source == cid]
+                if not sizes[cid]:
+                    continue
+                if not all(counts):
+                    raise DataError(f"走班 {slot.id} 中 {cid} 已填班级人数，请补齐各外出组的人数")
+                remaining = sizes[cid] - sum(counts)
+                if (cid in slot.regular and remaining <= 0) or (cid not in slot.regular and remaining != 0):
+                    raise DataError(f"走班 {slot.id} 中 {cid} 全班 {sizes[cid]} 人，外出 {sum(counts)} 人。"
+                                    "请核对人数，部分学生留在本班时请填「留班学科」")
+            resources = {("班级", cid) for cid in actual}
+            resources.update(("教师", tc.teacher_id) for tc in group if tc.teacher_id)
+            resources.update(("教室", tc.classroom) for tc in group if tc.classroom)
+            for d, start in slot.starts:
+                if start <= noon < start + slot.block - 1 or (slot.follows and start == noon + 1):
+                    raise DataError(f"走班「{slot.id}」的连续时段跨午休，请调整固定时段")
+                for per in range(start, start + slot.block):
+                    when = f"周{'一二三四五'[d-1]}第{per}节"
+                    if per not in cfg.periods():
+                        raise DataError(f"走班「{slot.id}」{when}超出每天节数，请检查起始节和连排节数")
+                    for label, value in sorted(resources):
+                        key = (d, per, label, value)
+                        if key in walk_times:
+                            raise DataError(f"{when}走班 {slot.id} 与 {walk_times[key]} 同时占用{label} {value}")
+                        walk_times[key] = slot.id
+                        if label == "教师" and (value, d, per) in occupied_by_teacher:
+                            raise DataError(f"教师 {value} 在{when}有固定课程，与走班 {slot.id} 冲突")
+                    for cid in actual:
+                        if (d, per) in fixed_by_class[cid] and fixed_by_class[cid][d, per] != slot.regular.get(cid):
+                            raise DataError(f"走班「{slot.id}」与 {cid} 的{when}固定课冲突")
+                    for sc in p.structured:
+                        if d not in sc.days or (sc.periods and per not in sc.periods):
+                            continue
+                        if ((sc.type == "class_unavailable" and sc.class_id in actual)
+                                or ((sc.type == "teacher_unavailable" or
+                                     (sc.type == "teacher_no_double_day" and slot.block > 1))
+                                    and any(tc.teacher_id == sc.teacher for tc in group))):
+                            raise DataError(f"走班「{slot.id}」{when}与特殊要求冲突：{sc.describe(p)}")
         for tc in p.teaching_classes:
             if not tc.slot:
                 raise DataError(f"走班教学班「{tc.id}」缺少独立时间")
@@ -43,8 +144,10 @@ def validate(p: Problem) -> List[str]:
                 t = p.teachers.get(tc.teacher_id)
                 if t is None or t.subject != tc.subject:
                     raise DataError(f"走班教学班「{tc.id}」的任课教师未登记或任教学科不符，请填写对应教师ID")
-            elif tc.subject not in NO_TEACHER_SUBJECTS:
+            elif not tc.host and tc.subject not in NO_TEACHER_SUBJECTS:
                 warnings.append(f"走班教学班「{tc.id}」未指定任课教师，无法检查教师冲突")
+            if not tc.classroom:
+                warnings.append(f"走班教学班「{tc.id}」没有教室，无法核对场地冲突或显示去向")
             for label, value in (("教师", tc.teacher_id), ("教室", tc.classroom)):
                 if not value:
                     continue
@@ -55,7 +158,7 @@ def validate(p: Problem) -> List[str]:
     for c in p.courses:
         if c.is_walk:
             continue
-        n_fixed = sum(s == c.subject for s in fixed.values())
+        n_fixed = sum(s == c.subject for s in fixed_by_class[c.class_id].values())
         if n_fixed > c.weekly:
             raise DataError(f"班级 {c.class_id} 的「{c.subject}」固定了 {n_fixed} 节，超过周课时 {c.weekly}")
         if c.block_len > 1 and cfg.consecutive.day_of(c.subject) is not None:
@@ -172,6 +275,7 @@ def validate(p: Problem) -> List[str]:
     for subj, cids in sorted(block_classes.items()):
         blen = next(c.block_len for c in p.courses if c.subject == subj and c.block_len > 1)
         starts = [i for i in cfg.periods() if i + blen <= cfg.schedule.periods_per_day + 1
+                  and not i <= cfg.schedule.morning_periods < i + blen - 1
                   and (not consec.allow_start_periods or i in consec.allow_start_periods)]
         # 同一教师的连堂块不可重叠。按起始节贪心取等长的不相交区间。
         n_pos, end = 0, 0
@@ -219,10 +323,6 @@ def validate(p: Problem) -> List[str]:
                 f"可能排不下（其带多个班时受同时段冲突限制）"
             )
 
-    # 6) 自习
-    if not any(c.subject == SELF_STUDY for c in p.courses):
-        warnings.append("课程表未指定「自习」课时，已由内核用剩余格子自动补齐")
-
     # 7) 结构化约束的可行性预检：必然无解的组合在这里秒级拒绝，
     #    不让用户等满求解时限才看到一句"约束互相冲突"（同 §3c 的设计动机）。
     unavailable = {}
@@ -232,10 +332,9 @@ def validate(p: Problem) -> List[str]:
         cells = unavailable.setdefault(sc.class_id, set())
         for d in sc.days:
             for per in sc.periods or cfg.periods():
-                if fixed.get((d, per), SELF_STUDY) != SELF_STUDY and any(
-                        c.class_id == sc.class_id and c.subject == fixed[d, per] and not c.is_walk
-                        for c in p.courses):
-                    raise DataError(f"班级 {sc.class_id} 周{d} 第{per}节禁排与固定课「{fixed[d, per]}」冲突")
+                subject = fixed_by_class[sc.class_id].get((d, per), SELF_STUDY)
+                if subject != SELF_STUDY:
+                    raise DataError(f"班级 {sc.class_id} 周{d} 第{per}节禁排与固定课「{subject}」冲突")
                 cells.add((d, per))
     for cid, cells in unavailable.items():
         study = sum(c.weekly for c in p.courses if c.class_id == cid and c.subject == SELF_STUDY)

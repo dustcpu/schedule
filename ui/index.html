@@ -23,10 +23,14 @@
             <p>请选择本机的 <strong>.xlsx 或 .xlsm</strong> 文件，里面要有下面这几张表（<strong>前三张必填</strong>）：</p>
             <ul>
               <li><strong>教师</strong>（必填）：教师ID、教师姓名、任教学科、职务（只需填语数英、物化生政史地等参与排课的教师，体育/艺术无需填写）</li>
-              <li><strong>班级</strong>（必填）：班级ID、班级名称、年级、班主任、选科（如物化生、政史地）</li>
+              <li><strong>班级</strong>（必填）：班级ID、班级名称、年级、班主任、选科（如物化生、政史地）。可加「学科名＋课时」列，例「信息课时」「通用课时」「校本课时」。留空沿用年级标准，填 0 表示本班不开课。学科要先列入课时标准。</li>
+              <li><strong>隔周上课</strong>：在「心理课时」等不分配教师的科目下填「单」或「双」，另一周同一节自习。每周都上填 1。</li>
               <li><strong>课时标准</strong>（必填）：学科、选考周课时、非选考周课时、连堂节数、连堂日</li>
               <li><strong>任课安排</strong>（可选）：想预先指定谁教哪个班就填；<strong>不填也可以</strong>，程序会自己分配教师</li>
-              <li><strong>走班时间</strong> + <strong>走班教学班</strong>（<strong>只有搞走班的学校才需要</strong>）：哪些班参与走班、每个教学班由哪些班的学生组成。<strong>不需要走班请将这两张表留空或删除</strong>，留着示例数据可能被当成真的。</li>
+              <li><strong>走班时间和走班教学班</strong>（可选）：每个来源班填一行。「固定时段」留空自动排，也可填「周二6、周三6、周四2、周五7」，每次写起始节。<strong>不走班请清空这两张表的示例行。</strong></li>
+              <li><strong>部分学生外出</strong>：只登记外出组，在「留班学科」填留在本班上的课。到别班跟班上课时填「并入班级ID」，任课教师留空。固定与留班、接收班的常规课同步，不另加课时。</li>
+              <li>「班级人数」可留空，填写后会核对外出和留班人数。同一时段有多个去向时分行写。全班还要单独上同科课时，在「走班另排学科」填学科名。</li>
+              <li>两组走班要前后相接时，在后一组的「紧接时段」填前一组ID。每组的参与班级包含接收班。</li>
             </ul>
             <p class="info-note">系统根据班级选科 + 课时标准自动生成每门课的周课时，并由排课引擎在排课的同时决定各班各科的任课教师。如需特殊指定（如某某老师教某个班），可在下方「特殊要求」中输入。体育活动为每天附加一节，不参与排课。<br>走班是可选功能：模板里附了「走班时间」「走班教学班」两张表，学校要搞走班就照格式填，不使用时可留空。</p>
           </div>
@@ -43,11 +47,45 @@
       </div>
       <div id="file-size" class="file-size"></div>
       <div id="validation-result" class="validation-result" style="display:none;"></div>
+      <label id="walk-accept-box" hidden><input type="checkbox" id="walk-accept"> 我已核对走班提示，按当前安排继续</label>
     </section>
 
     <section class="card">
-      <div class="step">② 特殊要求（可选，仅本次使用）</div>
-      <textarea id="requirements" placeholder="当前支持「指定某位老师教某个班的某个学科」，每行一条，格式：&#10;· 教师ID教班级ID学科（例如 T30教C05英语）&#10;· 行首加不加编号 1. 2. 都能识别&#10;选好输入文件后，下方「书写规范」会用你表里真实的教师ID举例"></textarea>
+      <div class="row req-head">
+        <div class="step">② 特殊要求（可选，仅本次使用）</div>
+        <button class="ghost-btn" id="btn-check">检查要求</button>
+      </div>
+      <p class="rule-hint" id="rule-empty">选好表格后，可直接点选教师、班级和时间。无需使用 AI。</p>
+      <fieldset id="rule-editor" hidden>
+        <div class="rule-fields">
+          <label>要求类型<select id="rule-type">
+            <option value="teacher_unavailable">教师不排课</option>
+            <option value="assign_teacher">指定任课教师</option>
+            <option value="class_fixed_subject">班级固定课</option>
+            <option value="class_unavailable">班级排自习</option>
+            <option value="teacher_max_classes">教师带班上限</option>
+            <option value="teacher_no_double_day">教师不排连堂</option>
+          </select></label>
+          <label id="teacher-field">教师<select id="rule-teacher"></select></label>
+          <label id="class-field">班级<select id="rule-class"></select></label>
+          <label id="subject-field">课程<select id="rule-subject"></select></label>
+          <label id="day-field">星期<select id="rule-day">
+            <option value="">请选择</option><option value="1">周一</option><option value="2">周二</option>
+            <option value="3">周三</option><option value="4">周四</option><option value="5">周五</option>
+          </select></label>
+          <label id="period-field">时段<select id="rule-period"></select></label>
+          <label id="end-field">至<select id="rule-end"></select></label>
+          <label id="max-field">最多带几个班<input type="number" id="rule-max" min="1" step="1"></label>
+          <button class="primary-btn" id="rule-add">添加要求</button>
+          <button class="link-btn" id="rule-reset" hidden>取消</button>
+        </div>
+        <p class="rule-hint" id="rule-hint"></p>
+      </fieldset>
+      <p class="rule-error" id="rule-error" role="alert"></p>
+      <fieldset id="rule-list" aria-label="已添加的要求"></fieldset>
+      <details id="advanced" class="advanced">
+      <summary>批量指定任课或粘贴 AI 返回的 JSON</summary>
+      <textarea id="requirements" placeholder="每行一条，例如 T30教C05英语。其他要求请优先在上方点选。粘贴 JSON 后点「检查要求」。"></textarea>
       <details class="spec-help">
         <summary>书写规范（点开看：支持哪些写法、哪些目前做不到）</summary>
         <div class="spec-body">
@@ -66,12 +104,9 @@
 
           <p class="spec-title">写法二：其他要求，填写 JSON</p>
           <p class="spec-alert">⚠️ 直接写中文句子（如「张老师周二没空」「T48不想周五上课」）
-             <b>不会生效</b> —— 程序只认「教师指定」和下面这种 JSON 两种写法。
-             也可在本机使用下方的提示词工具。不要向外部服务提供真实信息。</p>
+             <b>不会生效</b>。请优先在上方点选。不要向外部服务提供真实信息。</p>
           <p>下面这种 JSON 可以直接整段粘进上面的输入框（<b>只粘 <code>{ … }</code> 那一段，
-             或连开头结尾的 <code>```json</code> / <code>```</code> 一起粘，都可以</b>），能精确表达 5 类要求：
-             老师某天或某节没空、老师不想某天上连堂、某班某天或某节不排课（该格排自习）、
-             老师最多带几个班。</p>
+             或连开头结尾的 <code>```json</code> / <code>```</code> 一起粘，都可以</b>）。除了指定任课，还支持以下 5 类要求。</p>
           <pre class="spec-code">```json
 {
   "version": 1,
@@ -79,13 +114,14 @@
     {"type": "teacher_unavailable",   "teacher": "T30", "days": [2]},
     {"type": "teacher_no_double_day", "teacher": "T30", "days": [2]},
     {"type": "class_unavailable",     "class": "C01", "day": 5, "periods": [7, 8]},
+    {"type": "class_fixed_subject",   "class": "C01", "subject": "物理", "day": 3, "period": 2},
     {"type": "teacher_max_classes",   "teacher": "T30", "max": 2}
   ]
 }
 ```</pre>
           <ul>
             <li><code>days</code> 用 1~5 表示周一到周五；<code>periods</code> 省略＝全天，
-                节次 1~8（上午 1~5、下午 6~8）</li>
+                节次按设置中的每天节数填写</li>
             <li><b>有行政职务的老师要避开会议</b> —— 把要开会的那几节写进 <code>periods</code> 就行。
                 例如「周三第 7、8 节开行政会」，写成
                 <code>{"type":"teacher_unavailable","teacher":"T30","days":[3],"periods":[7,8]}</code>；
@@ -98,7 +134,7 @@
             <li>「某老师教的班里必须包含某个班」—— 如：教师T30所教的班级里必须有一个是C05</li>
             <li>「两位老师必须 / 不能教同一年级」</li>
             <li>「如果……就……」这类条件要求</li>
-            <li>「某类班每周加一节某课」—— 请改在「课时标准」表的「非选考周课时」里填数字</li>
+            <li>某个班要增减课时，请在「班级」表添加对应列（如「物理课时」），填调整后的每周总节数。</li>
           </ul>
 
           <p>普通说明文字（如「年级：高二」「2026年秋季作息」）不影响排课，也不会误报。</p>
@@ -107,18 +143,14 @@
         </div>
       </details>
 
-      <!-- 「用 AI 转」（2026-10-04 用户拍板）：主路径改为「用外部 AI 把中文转成 JSON，
-           软件只负责校验与生效」，离线词典降级为兜底。
-           刻意把提示词**明文展示在文本框里**、让用户自己选中复制：
-           便于查看和调试，也不碰剪贴板 API（Tauri webview 里可能被拒）。 -->
       <details class="ai-help">
-        <summary>不会写？让 AI 帮你转成程序认识的格式</summary>
+        <summary>可选工具 · 生成 AI 提示词（仅处理上方文本）</summary>
         <div class="ai-body">
           <ol>
             <li>先选好输入表，再填写要求。生成提示词时只替换能匹配的姓名和班级名，不附名册。</li>
             <li><b>复制前请逐行核对。</b>自由文本可能含未识别的姓名、联系方式或学校信息。涉及真实信息请仅使用离线工具。</li>
             <li>把 AI 返回的内容<b>整段粘回上面的输入框</b>（有没有 <code>```json</code>
-                那几行都行，软件两种都认），再点「开始排课」。</li>
+                那几行都行，软件两种都认），点「检查要求」逐条对照原意。</li>
           </ol>
           <div class="ai-actions">
             <button id="btn-gen-prompt" class="primary-btn">生成提示词（给 AI 看）</button>
@@ -128,6 +160,9 @@
           <p id="ai-note" class="ai-note"></p>
         </div>
       </details>
+      </details>
+      <div id="req-review" aria-live="polite" hidden></div>
+      <label id="req-accept-box" hidden><input type="checkbox" id="req-accept"> 我已核对，允许跳过上述未识别的要求</label>
     </section>
 
     <section class="card">
@@ -144,35 +179,32 @@
       <button id="btn-edit-limits" class="link-btn">修改设置</button>
     </div>
 
-    <!-- 状态与进度放在「开始排课」上面：提示（如「请先选择文件」）出现在视线要经过的地方，
-         之前放在按钮下面，容易被漏看。 -->
-    <div id="status" class="status ready">就绪</div>
-
-    <div id="log-hint" class="log-hint hidden">
-      日志仅记录运行阶段和耗时，<button id="btn-open-logs" class="link-btn">打开日志文件夹</button>
-    </div>
-
-    <!-- 排课进度条（2026-10-01）：前端轮询外壳的 get_progress 命令驱动。
-         注意不要改回 Tauri 事件——本项目没有 capabilities 配置，事件会被静默拒绝。 -->
-    <div id="progress" class="progress hidden">
-      <div class="progress-track"><div id="progress-fill" class="progress-fill"></div></div>
-      <div id="progress-text" class="progress-text"></div>
-    </div>
-
-    <button id="btn-run" class="big-btn">
-      <span id="btn-run-text">开始排课</span>
-      <span id="btn-spinner" class="spinner hidden"></span>
-    </button>
-
-    <!-- 取消排课：只在排课中出现。一趟约 3 分钟，中途想放弃以前只能关窗口，
-         而关闭默认是收进托盘——进程还占着，不知道的人会以为程序卡死了。 -->
-    <button id="btn-cancel" class="ghost-btn danger cancel-btn hidden">取消排课</button>
-
     <section id="result-area" class="result hidden">
       <div class="step">结果文件</div>
       <div id="result-cards" class="result-cards"></div>
     </section>
   </main>
+
+  <footer class="run-bar">
+    <div class="run-feedback">
+      <div id="status" class="status ready" role="status">就绪</div>
+
+      <div id="log-hint" class="log-hint hidden">
+        日志仅记录运行阶段和耗时，<button id="btn-open-logs" class="link-btn">打开日志文件夹</button>
+      </div>
+      <!-- 进度由前端轮询外壳的 get_progress 命令驱动。 -->
+      <div id="progress" class="progress hidden">
+        <div class="progress-track"><div id="progress-fill" class="progress-fill"></div></div>
+        <div id="progress-text" class="progress-text"></div>
+      </div>
+    </div>
+    <button id="btn-run" class="big-btn">
+      <span id="btn-run-text">开始排课</span>
+      <span id="btn-spinner" class="spinner hidden"></span>
+    </button>
+
+    <button id="btn-cancel" class="ghost-btn danger cancel-btn hidden">取消排课</button>
+  </footer>
 
   <!-- 新手教程遮罩 -->
   <div id="tutorial-overlay" class="tutorial-overlay hidden">
@@ -232,7 +264,8 @@
     // 免得跑到一半把条件改了，界面显示的和这次实际用的对不上。
     function setBusy(busy) {
       ['btn-pick-file', 'btn-pick-dir', 'btn-settings',
-       'btn-download-template', 'btn-edit-limits', 'requirements', 'btn-gen-prompt'].forEach(id => {
+       'btn-download-template', 'btn-edit-limits', 'requirements', 'btn-gen-prompt',
+       'btn-check', 'rule-editor', 'rule-list', 'req-accept','walk-accept'].forEach(id => {
         const el = $(id);
         if (el) el.disabled = busy;
       });
@@ -309,7 +342,7 @@
 输出格式（version 固定为 1）：
 {"version": 1, "constraints": [ ... ], "unrecognized": [ ... ]}
 
-只允许出现以下 5 种 type，字段名必须照抄：
+只允许出现以下 6 种 type，字段名必须照抄：
 
 1. 指定任课
    {"type":"assign_teacher","teacher":"T30","class":"C05","subject":"数学"}
@@ -322,11 +355,13 @@
    {"type":"class_unavailable","class":"C01","day":5,"periods":[7,8]}
 5. 教师最多带几个班
    {"type":"teacher_max_classes","teacher":"T30","max":2}
+6. 某班固定一节常规课（只固定现有课时，不增加课时）
+   {"type":"class_fixed_subject","class":"C01","subject":"物理","day":3,"period":2}
 
 严格规则：
-- days 用 1-5 表示周一到周五；节次 1-8（上午 1-5、下午 6-8）。
+- days 用 1-5 表示周一到周五。{SCHEDULE}
 - teacher 和 class 只能使用要求中出现的编号，保留前导零。
-- 认不出、没把握、或不属于这 5 类的要求，一律原句放进 "unrecognized"，绝对不要编造字段或类型。
+- 认不出、没把握、或不属于这 6 类的要求，一律原句放进 "unrecognized"，绝对不要编造字段或类型。
 - 一句话可能拆成多条（如「周一和周三」拆两条）。
 
 待解析的要求：
@@ -374,7 +409,9 @@
       }
       const lines = clean.split('\n').map(s => s.trim()).filter(Boolean)
         .map((s, i) => (i + 1) + '. ' + s).join('\n');
-      $('ai-prompt').value = AI_PROMPT_TEMPLATE.replace('{LINES}', () => lines);
+      $('ai-prompt').value = AI_PROMPT_TEMPLATE.replace('{SCHEDULE}',
+        '每天共 ' + periodsPerDay() + ' 节，前 ' + morningCount() + ' 节是上午，其余为下午。')
+        .replace('{LINES}', () => lines);
       $('btn-sel-prompt').disabled = false;
       note.textContent = '已在本机生成，不附名册。请核对未识别的姓名、地点及其他个人信息。';
     };
@@ -387,13 +424,222 @@
 
     let inputPath = null;
     let outputDir = null;
+    let choosingDirectory = false;
+    let directoryRevision = 0;
+    let unsavedDirectory = false;
     let currentConfig = null;
     // 仅在当前窗口复用预检。文件、要求或硬限制变化后，旧结论失效。
     let lastValidationKey = null;
     let lastValidatedOk = false;
     let validationSerial = 0;
     let pendingCheck = null;
+    // 只在窗口内保存点选内容，不把这些要求或名册放进 AI 提示词。
+    const quickRules = [];
+    let roster = { teachers: [], classes: [] };
+    let reviewNeeded = false;
+    let draft = false;
+    const periodsPerDay = () => currentConfig?.hard_limits.schedule.periods_per_day || 8;
+    const morningCount = () => Math.min(periodsPerDay(), currentConfig?.hard_limits.schedule.morning_periods ?? 5);
+    const option = (value, text) => '<option value="' + esc(value) + '">' + esc(text) + '</option>';
+    const choose = option('', '请选择');
+    const typeOfRule = () => $('rule-type').value || 'teacher_unavailable';
+    const selectedClass = () => roster.classes.find(c => c[0] === $('rule-class').value);
+    const selectedTeacher = () => roster.teachers.find(t => t[0] === $('rule-teacher').value);
+    const displayName = ([id, name]) => !name || name === id ? id : name + '（' + id + '）';
+
+    function ruleText() {
+      const manual = $('requirements').value.trim();
+      if (!quickRules.length) return manual;
+      // 点选规则单独成段，避免手写部分的残缺 JSON 吞掉前面的有效规则。
+      const data = JSON.stringify({version: 1, constraints: quickRules.map(r => r.data)})
+        .replaceAll('`', '\\u0060');
+      return [data, manual].filter(Boolean).join('\n\n');
+    }
+
+    function resetReview() {
+      reviewNeeded = false;
+      $('req-review').hidden = $('req-accept-box').hidden = true;
+      $('req-accept').checked = false;
+      $('walk-accept-box').hidden = true;
+      $('walk-accept').checked = false;
+    }
+
+    function rulesChanged() {
+      invalidateCheck();
+      $('result-area').classList.add('hidden');
+      setStatus('ready', '要求已更新，开始排课前会重新检查。');
+    }
+
+    function updateRuleFields() {
+      const type = typeOfRule();
+      const fixed = type === 'class_fixed_subject';
+      const assign = type === 'assign_teacher';
+      const timed = type.endsWith('_unavailable');
+      $('teacher-field').hidden = type.startsWith('class_');
+      $('class-field').hidden = !(assign || type.startsWith('class_'));
+      $('subject-field').hidden = !fixed;
+      $('day-field').hidden = assign || type === 'teacher_max_classes';
+      $('period-field').hidden = !(timed || fixed);
+      $('max-field').hidden = type !== 'teacher_max_classes';
+      const start = Number($('rule-period').value);
+      $('end-field').hidden = !timed || !start;
+      $('rule-hint').textContent = ({
+        teacher_no_double_day: '如果选中该科的固定连堂日，这位教师可能无法承担该科任课。',
+        class_unavailable: '占用现有自习课时。自习不够时，请先调整班级课时。',
+        class_fixed_subject: '只固定已有课程的时间。若本班不开校本课，请在「班级」表的「校本课时」填 0。',
+        teacher_max_classes: '统计常规任课班级，不含走班教学班。',
+        assign_teacher: '按教师的任教学科指定常规课。走班教师请填在「走班教学班」表。'
+      })[type] || '可选全天、半天或起止节次。多天或不连续的时段请分条添加。';
+      $('rule-reset').hidden = !draft;
+    }
+
+    function resetDraft() {
+      draft = false;
+      $('rule-error').textContent = '';
+      for (const id of ['teacher','class','day','max']) $('rule-' + id).value = '';
+      $('rule-subject').innerHTML = choose;
+      const special = typeOfRule() === 'class_fixed_subject' ? '' :
+        option('all','全天') + (morningCount() ? option('am','上午') : '') +
+        (periodsPerDay() > morningCount() ? option('pm','下午') : '');
+      $('rule-period').innerHTML = choose + special + Array.from({length: periodsPerDay()},
+        (_, i) => option(i + 1, '第' + (i + 1) + '节')).join('');
+      $('rule-period').value = $('rule-subject').value = $('rule-end').value = '';
+      updateRuleFields();
+    }
+
+    function loadRoster(stats) {
+      const next = {teachers: stats.teacher_options || [], classes: stats.class_options || []};
+      if (JSON.stringify(roster) === JSON.stringify(next)) return;
+      roster = next;
+      $('rule-editor').hidden = !next.classes.length;
+      $('rule-empty').hidden = !!next.classes.length;
+      $('rule-teacher').innerHTML = choose + next.teachers.map(t =>
+        option(t[0], displayName(t) + ' · ' + t[2])).join('');
+      $('rule-class').innerHTML = choose + next.classes.map(c => option(c[0], displayName(c))).join('');
+      resetDraft();
+    }
+
+    $('rule-reset').onclick = $('rule-type').onchange = resetDraft;
+    for (const field of ['teacher','class','subject','day','period','end','max']) {
+      $('rule-' + field).onchange = () => {
+        draft = true;
+        $('rule-error').textContent = '';
+        if (field === 'class') {
+          $('rule-subject').innerHTML = choose + (selectedClass()?.[2] || []).map(s => option(s,s)).join('');
+        }
+        if (field === 'period') {
+          const start = Number($('rule-period').value);
+          $('rule-end').innerHTML = start ? Array.from({length: periodsPerDay() - start + 1},
+            (_, i) => option(start + i, '第' + (start + i) + '节')).join('') : '';
+          $('rule-end').value = start ? String(start) : '';
+        }
+        updateRuleFields();
+      };
+    }
+
+    function renderRules() {
+      $('rule-list').innerHTML = quickRules.map((entry, i) =>
+        '<div class="rule-item"><span>' + esc(entry.label) + '</span><button class="link-btn" data-remove="' +
+        i + '">移除</button></div>').join('');
+      rulesChanged();
+    }
+    $('rule-list').onclick = e => {
+      if (e.target.dataset.remove == null || $('rule-list').disabled) return;
+      quickRules.splice(Number(e.target.dataset.remove), 1);
+      renderRules();
+    };
+    $('rule-add').onclick = () => {
+      const fail = msg => { $('rule-error').textContent = msg; };
+      const type = typeOfRule();
+      const data = { type };
+      const teacher = selectedTeacher(), cls = selectedClass();
+      const day = Number($('rule-day').value);
+      const period = $('rule-period').value;
+      if (!$('teacher-field').hidden) {
+        if (!teacher) return fail('请选择教师。');
+        data.teacher = teacher[0];
+      }
+      if (!$('class-field').hidden) {
+        if (!cls) return fail('请选择班级。');
+        data.class = cls[0];
+      }
+      if (!$('day-field').hidden && !day) return fail('请选择星期。');
+      if (!$('period-field').hidden && !period) return fail('请选择时段。');
+      let label;
+      if (type === 'assign_teacher') {
+        data.subject = teacher[2];
+        if (!cls[2].includes(data.subject)) return fail('这个班没有该教师所教的常规课，请核对课时及走班安排。');
+        label = displayName(teacher) + ' 教 ' + displayName(cls) + ' 的' + data.subject;
+      } else if (type === 'class_fixed_subject') {
+        data.subject = $('rule-subject').value;
+        if (!data.subject) return fail('请选择课程。');
+        data.day = day;
+        data.period = Number(period);
+        label = displayName(cls) + ' ' + DAY_NAMES[day] + '第' + period + '节固定上' + data.subject;
+      } else if (type === 'teacher_max_classes') {
+        data.max = Number($('rule-max').value);
+        if (!Number.isSafeInteger(data.max) || data.max < 1 || data.max > roster.classes.length)
+          return fail('请输入 1 到 ' + roster.classes.length + ' 之间的整数。');
+        label = displayName(teacher) + ' 最多带 ' + data.max + ' 个班';
+      } else if (type === 'teacher_no_double_day') {
+        data.days = [day];
+        label = displayName(teacher) + ' ' + DAY_NAMES[day] + '不排连堂';
+      } else {
+        if (data.class) data.day = day;
+        else data.days = [day];
+        let when = '全天';
+        if (period !== 'all') {
+          const from = period === 'am' ? 1 : period === 'pm' ? morningCount() + 1 : Number(period);
+          const to = period === 'am' ? morningCount() : period === 'pm' ? periodsPerDay() : Number($('rule-end').value);
+          if (!from || to < from || to > periodsPerDay()) return fail('请重新选择起止节次。');
+          data.periods = Array.from({length: to - from + 1}, (_, i) => i + from);
+          when = '第' + (from === to ? from : from + '–' + to) + '节';
+        }
+        label = displayName(data.class ? cls : teacher) + ' ' + DAY_NAMES[day] + when +
+          (data.class ? '排自习' : '不排课');
+      }
+      if (quickRules.some(r => JSON.stringify(r.data) === JSON.stringify(data))) return fail('已添加相同要求。');
+      quickRules.push({data, label});
+      resetDraft();
+      renderRules();
+    };
+
+    function renderReview(st, requirements) {
+      const check = st.requirement_check;
+      if (!check || (!check.total && !requirements.trim() && !currentConfig.hard_limits.extra_constraints?.trim())) return;
+      const lines = check.understood || [];
+      reviewNeeded = !!check.bad || !check.total;
+      const issues = check.total ? check.notes || [] : ['没有识别到可执行的要求，请核对输入。'];
+      $('req-review').innerHTML = '<b>已识别 ' + lines.length + ' 条要求（含设置中的常用要求）</b>' +
+        lines.map(line => '<div>' + esc(line) + '</div>').join('') +
+        (reviewNeeded ? '<div class="rule-error"><b>以下内容不会排入课表</b><br>' +
+          issues.map(esc).join('<br>') + '</div>' : '');
+      $('req-review').hidden = false;
+      $('req-accept-box').hidden = !reviewNeeded;
+    }
+    function pendingReview() {
+      if (!$('walk-accept-box').hidden && !$('walk-accept').checked)
+        return {id:'walk-accept-box', message:'请在第①步核对走班提示，修正表格或确认继续。'};
+      if (reviewNeeded && !$('req-accept').checked)
+        return {id:'req-review', message:'请在第②步修改未识别的要求或确认跳过。'};
+      return null;
+    }
+    function showCheckStatus(valid) {
+      if (!valid) return setStatus('warn', '请核对第①步的错误提示。');
+      const pending = pendingReview();
+      setStatus(pending ? 'warn' : 'ready', pending?.message || '检查通过，可以开始排课。');
+    }
+    $('walk-accept').onchange = $('req-accept').onchange = () => showCheckStatus(lastValidatedOk);
+    $('btn-check').onclick = async () => {
+      if (!inputPath) return setStatus('error', '请先选择输入文件。');
+      const ok = await validateSelectedFile(inputPath);
+      const panel = ok ? $(pendingReview()?.id || 'req-review') : $('validation-result');
+      if (!panel.hidden) panel.scrollIntoView?.({block:'nearest'});
+      showCheckStatus(ok);
+    };
+
     function invalidateCheck() {
+      resetReview();
       validationSerial++;
       lastValidationKey = null;
       pendingCheck = null;
@@ -407,14 +653,14 @@
     const DAY_NAMES = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 
     async function refreshConfig() {
+      const revision = directoryRevision;
       const cfg = await invoke('get_config');
       if (currentConfig && JSON.stringify(currentConfig.hard_limits) !== JSON.stringify(cfg.hard_limits)) {
         invalidateCheck();
       }
       currentConfig = cfg;
-      if (currentConfig.default_output_dir) {
-        outputDir = currentConfig.default_output_dir;
-        $('dir-name').textContent = outputDir;
+      if (!choosingDirectory && !unsavedDirectory && revision === directoryRevision) {
+        showDirectory(cfg.default_output_dir);
       }
       // ⚠️ 不再恢复「上次使用的输入文件」（2026-10-09 用户拍板，改动前请先确认）。
       // 每次打开都要自己重新选，选完**立刻预检**（见 btn-pick-file）。
@@ -444,12 +690,12 @@
 
     async function validateSelectedFile(path, force = false) {
       const start = validationSerial;
-      const requirements = $('requirements').value;
+      const requirements = ruleText();
       try {
         await refreshConfig();
-        if (path !== inputPath || requirements !== $('requirements').value) return false;
+        if (path !== inputPath || requirements !== ruleText()) return false;
         const info = await invoke('get_file_info', { path });
-        if (path !== inputPath || requirements !== $('requirements').value) return false;
+        if (path !== inputPath || requirements !== ruleText()) return false;
         const key = JSON.stringify([path, info.size_bytes, info.modified_ts, currentConfig.hard_limits, requirements]);
         if (!force && pendingCheck && pendingCheck.key === key) return pendingCheck.promise;
         if (!force && info.exists && key === lastValidationKey && lastValidatedOk) return true;
@@ -485,6 +731,9 @@
 
       const parts = [];
       const st = r.stats || {};
+      $('walk-accept-box').hidden = !r.valid || !st.walk_issues?.length;
+      if (st.class_options) loadRoster(st);
+      renderReview(st, requirements);
       // 「书写规范」用真实 ID 举例（见 renderSpecSamples）
       specSamples.teachers = st.teacher_ids || [];
       specSamples.classes = st.class_ids || [];
@@ -500,7 +749,9 @@
 
       let html = '';
       if (r.valid) {
-        html += '<div class="validate-ok">输入文件检查通过</div>';
+        html += st.walk_issues?.length ? '<div class="validate-error">文件可用，请核对下方走班提示</div>' :
+          reviewNeeded ? '<div class="validate-error">文件可用，第②步有要求未识别</div>' :
+          '<div class="validate-ok">输入文件检查通过</div>';
       } else {
         html += '<div class="validate-error">输入文件有问题，请先修正再排课</div>';
       }
@@ -512,11 +763,18 @@
         html += '<div class="validate-errors">' +
           r.errors.map(e => '· ' + esc(e)).join('<br>') + '</div>';
       }
+      const changes = [...(st.class_changes || []), ...(st.walk_times || [])];
+      if (st.walk_review?.length) html += '<details><summary>按班核对走班去向、留班和接收人数</summary>' +
+        st.walk_review.map(esc).join('<br>') + '</details>';
+      if (changes.length) html += '<details><summary>核对分班课时和走班时段（' +
+        changes.length + '）</summary>' + changes.map(esc).join('<br>') + '</details>';
       if (r.warnings && r.warnings.length) {
         // ⚠️ 不要再用 inline style 写死颜色：这里有现成的 .validate-warnings
         // （这些文本来自引擎回显的 Excel 内容，必须转义 —— 见 esc 的说明）
-        html += '<div class="validate-warnings">' +
-          r.warnings.map(w => '· ' + esc(w)).join('<br>') + '</div>';
+        const notices = r.warnings.filter(w => !w.startsWith('特殊要求汇总') && !w.startsWith('已接收 ') &&
+          !w.startsWith('已从额外约束') && !w.startsWith('没有预设任课安排'));
+        if (notices.length) html += '<div class="validate-warnings">' +
+          notices.map(w => '· ' + esc(w)).join('<br>') + '</div>';
       }
       box.innerHTML = html;
       lastValidationKey = key;
@@ -527,6 +785,13 @@
     $('btn-pick-file').onclick = async () => {
       const p = await invoke('pick_input_file');
       if (p) {
+        if (inputPath && p !== inputPath) {
+          // 名册切换后不能把同一编号当成同一人。
+          quickRules.length = 0;
+          $('rule-list').innerHTML = '';
+          $('requirements').value = '';
+        }
+        loadRoster({});
         invalidateCheck();
         $('result-area').classList.add('hidden');
         $('log-hint').classList.add('hidden');
@@ -534,8 +799,7 @@
         inputPath = p;
         $('file-name').textContent = p;
         const valid = await validateSelectedFile(p, true);
-        if (p === inputPath) setStatus(valid ? 'ready' : 'warn',
-          valid ? '输入检查通过，可以开始排课。' : '请核对输入文件或排课设置。');
+        if (p === inputPath) showCheckStatus(valid);
       }
     };
 
@@ -543,20 +807,30 @@
       invoke('download_template').catch(e => logErr('下载输入模板', e));
     };
 
+    function showDirectory(path) {
+      outputDir = path;
+      $('dir-name').textContent = path || '未选择目录';
+      $('dir-name').title = path || '';
+    }
+
     $('btn-pick-dir').onclick = async () => {
-      const p = await invoke('pick_output_dir');
-      if (p) {
-        outputDir = p;
-        $('dir-name').textContent = p;
-        try {
-          await invoke('set_config', {
-            config: { ...await invoke('get_config'), default_output_dir: outputDir }
-          });
-        } catch (e) {
-          // 保存失败要说出来：不然用户以为目录记住了，下次打开又变回去
-          logErr('保存输出目录', e);
-          setStatus('warn', '输出目录没能保存（详情见日志文件夹）');
-        }
+      if (choosingDirectory) return;
+      // 系统对话框关闭时会触发 focus。期间返回的旧设置不能覆盖本次选择。
+      choosingDirectory = true;
+      try {
+        const path = await invoke('pick_output_dir');
+        if (!path) return;
+        showDirectory(path);
+        unsavedDirectory = true;
+        const cfg = await invoke('get_config');
+        await invoke('set_config', { config: { ...cfg, default_output_dir: path } });
+        unsavedDirectory = false;
+      } catch (e) {
+        logErr('选择输出目录', e);
+        setStatus('warn', unsavedDirectory ? '本次使用所选目录，未能保存为默认目录。' : '无法选择目录，请重试。');
+      } finally {
+        ++directoryRevision;
+        choosingDirectory = false;
       }
     };
 
@@ -570,6 +844,7 @@
       const el = $('status');
       el.className = 'status ' + cls;
       el.textContent = text;
+      el.scrollTop = 0;
       if (warnings && warnings.length) {
         const ul = document.createElement('ul');
         ul.className = 'warnings';
@@ -691,12 +966,15 @@
         cards.appendChild(card);
       }
 
-      // 打开文件夹按钮
-      if (files.length) {
+      // 输出失败时，外壳可能将其中一个文件另存到恢复目录。
+      const folders = new Set(files.map(f => f.path.slice(0, Math.max(
+        f.path.lastIndexOf('/'), f.path.lastIndexOf('\\')) + 1)).filter(Boolean));
+      for (const folder of folders) {
         const openDirBtn = document.createElement('button');
         openDirBtn.className = 'ghost-btn open-dir-btn';
-        openDirBtn.textContent = '打开所在文件夹';
-        openDirBtn.onclick = () => invoke('open_path', { path: outputDir });
+        openDirBtn.textContent = folders.size === 1 ? '打开所在文件夹' : '打开 ' + folder;
+        openDirBtn.title = folder;
+        openDirBtn.onclick = () => invoke('open_path', { path: folder });
         cards.appendChild(openDirBtn);
       }
 
@@ -704,6 +982,12 @@
     }
 
     $('btn-run').onclick = async () => {
+      if (choosingDirectory) return;
+      if (draft) {
+        $('rule-error').textContent = '这条要求还没有添加。请点「添加要求」或「取消」。';
+        $('rule-editor').scrollIntoView?.({block:'center'});
+        return;
+      }
       if (!inputPath) {
         setStatus('error', '请先选择输入 Excel 文件');
         return;
@@ -716,10 +1000,12 @@
       btn.disabled = true;
       setBusy(true);
       const ok = await validateSelectedFile(inputPath);
-      if (!ok) {
+      const pending = ok && pendingReview();
+      if (!ok || pending) {
         setBusy(false);
         btn.disabled = false;
-        setStatus('error', '输入文件有问题，请按下面红字里的说明修正后再点「开始排课」');
+        setStatus('error', pending ? pending.message : '请按第①步的红字提示修改后再排课。');
+        $(pending ? pending.id : 'validation-result').scrollIntoView?.({block:'center'});
         return;
       }
       $('btn-run-text').textContent = '排课中...';
@@ -737,7 +1023,7 @@
       try {
         const r = await invoke('run_scheduler', {
           inputPath: inputPath,
-          requirements: $('requirements').value,
+          requirements: ruleText(),
           outputDir: outputDir
         });
         if (r.code === 0) {
@@ -773,6 +1059,8 @@
           hideProgress();
         }
         $('btn-run-text').textContent = failed ? '重试' : '开始排课';
+        const results = $('result-area');
+        if (!results.classList.contains('hidden')) results.scrollIntoView?.({block:'start'});
       }
     };
 
@@ -812,13 +1100,7 @@
     // config.json 里的 window_state 一直是 null：这个功能从来没生效过。
 
     // 不从本地存储恢复或保存可能含姓名的特殊要求。
-    $('requirements').addEventListener('input', () => {
-      clearPrompt();
-      lastValidationKey = null;
-      validationSerial++;
-      pendingCheck = null;
-      $('validation-result').style.display = 'none';
-    });
+    $('requirements').addEventListener('input', rulesChanged);
 
     // ==================== 新手教程 ====================
     const TUTORIAL_STEPS = [
@@ -829,13 +1111,13 @@
       },
       {
         icon: '📊',
-        title: '第一步：上传 Excel 数据',
-        desc: '点击「选择文件」，上传包含教师、班级、课时标准的 Excel 文件（任课安排可选）。选完文件会「立刻自动检查」，格式、缺列、周课时超额这些当场就告诉你，不用等排完才发现。不确定格式？最上方蓝色卡片里写了详细要求，可以下载模板参考。'
+        title: '第一步：选择本机 Excel 文件',
+        desc: '选择填写好的输入模板。程序会检查教师、班级、课时和走班安排。走班时请展开「按班核对走班去向、留班和接收人数」，确认分组正确。'
       },
       {
         icon: '📝',
         title: '第二步：写特殊要求（可选）',
-        desc: '指定任课可按「T30教C05英语」填写。其他要求请参考「书写规范」里的 JSON 示例。只在本次使用，关闭程序后不保存。包含真实信息的内容请始终离线处理。'
+          desc: '选好表格后，选择要求类型、教师或班级、时间，点「添加要求」。可以连续添加多条，再点「检查要求」核对。全程在本机完成，无需复制给 AI。'
       },
       {
         icon: '📁',

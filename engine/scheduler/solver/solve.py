@@ -248,7 +248,29 @@ def solve_plans(bundle: ModelBundle, log=None) -> Tuple[List[Plan], List[str], s
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             solver.parameters.fix_variables_to_their_hinted_value = False
             solver.parameters.max_time_in_seconds = max(0.01, budget - (time.monotonic() - started))
+            # 走班时贪心分配常会撞上同步课。先找一组实际可行的任课，再固定任课优化时段。
+            recover = (cfg.solver.fast_mode and bundle.problem.walk_enabled and bool(bundle.y)
+                       and not cfg.solver.assign_nogood and budget >= 5)
+            solver.parameters.stop_after_first_solution = recover
             status = solver.Solve(bundle.model)
+            if recover and status in (cp_model.FEASIBLE, cp_model.OPTIMAL):
+                bundle.model.clear_hints()
+                for v in bundle.y.values():
+                    if solver.Value(v):
+                        bundle.model.AddHint(v, 1)
+                fast = True
+                left = budget - (time.monotonic() - started)
+                if left >= 1 and status != cp_model.OPTIMAL:
+                    refine = cp_model.CpSolver()
+                    refine.parameters.num_search_workers = workers
+                    refine.parameters.random_seed = 1000 + 37 * i
+                    refine.parameters.max_time_in_seconds = min(7.0, left)
+                    refine.parameters.fix_variables_to_their_hinted_value = True
+                    refined = refine.Solve(bundle.model)
+                    if (refined in (cp_model.FEASIBLE, cp_model.OPTIMAL)
+                            and refine.ObjectiveValue() < solver.ObjectiveValue()):
+                        solver = refine
+                        status = cp_model.FEASIBLE
         elif status == cp_model.OPTIMAL:
             status = cp_model.FEASIBLE  # 子问题的最优不等于整体最优
         solved_ok = status in (cp_model.OPTIMAL, cp_model.FEASIBLE)

@@ -31,6 +31,7 @@ output/
 **/structured_requirements.json
 **/status.json
 !engine/test_input_walk/input.xlsx
+!engine/test_input_walk/留班与并入.xlsx
 !engine/test_input_25_new/input.xlsx
 !engine/test_input_25_new_req/input.xlsx
 !src-tauri/resources/input_template.xlsx

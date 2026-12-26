@@ -17,6 +17,7 @@
   7) --full：25 班完整排课 + verify_hard 校验交付文件
   8) 模板、异常输入、求解回退、导出与打包引擎管道预检
   9) 前端预检缓存、提示词与求解选项（需要 Node.js）
+  10) --full：25 班复合走班与 A3 打印检查（需要 PyMuPDF）
 """
 import io
 import os
@@ -148,6 +149,14 @@ run_script(
     os.path.join(HERE, "ui_regression.mjs"),
     expect=["UI regression passed"],
 )
+
+if FULL:
+    run_script(
+        "10) 25 班留班、并入、紧接时段和 A3 单页打印",
+        os.path.join(HERE, "grade_smoke.py"),
+        args=[ENGINE_EXE] if os.path.isfile(ENGINE_EXE) else [],
+        expect=["25 班复合场景通过", "整周 A3 横向单页通过"],
+    )
 
 # ---- 汇总 ----
 print("\n" + "=" * 78)
