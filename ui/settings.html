@@ -62,7 +62,7 @@
           <div class="hl-field"><label for="solver-seconds">每套最多用时（秒）</label>
             <input type="number" id="solver-seconds" min="5" max="420" required></div>
         </div>
-        <p style="font-size:12px;color:#555;line-height:1.6">快速模式优先固定一组均衡任课，无法排出时自动联合求解。想比较不同任课分配时，可选择联合求解。全部方案共用 7 分钟求解时间。</p>
+        <p style="font-size:12px;color:#555;line-height:1.6">快速模式优先排出课表，利用余时尝试更好的任课组合。联合求解同时安排教师和时段，通常耗时更长。两种模式均可能沿用同一组任课，全部方案共用 7 分钟求解时间。</p>
       </div>
 
       <div class="hl-group">
@@ -164,7 +164,7 @@
     <section class="card">
       <div class="step">关于</div>
       <div class="about">
-        <p><strong>排课助手</strong> <span id="app-version">v0.1.17</span></p>
+        <p><strong>排课助手</strong> <span id="app-version">v0.1.18</span></p>
         <p>作者：Dust.</p>
         <p>本程序平时不联网、不上传任何数据；只有你点「检查更新」时，才会向仓库查一次版本号。</p>
         <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">

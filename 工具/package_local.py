@@ -16,7 +16,7 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def package(dest):
+def package(dest, *, portable_only=False):
     version = json.loads((tauri / "tauri.conf.json").read_text("utf8"))["version"]
     setup = f"排课助手_{version}_x64-setup.exe"
     app = release / "paike-assistant.exe"
@@ -40,7 +40,7 @@ def package(dest):
     }
     installer = release / "bundle" / "nsis" / setup
     # Tauri 写完 NSIS 后还原主程序的 bundle 标志，修改时间可能晚几毫秒。
-    if not installer.is_file() or installer.stat().st_mtime + 2 < app.stat().st_mtime:
+    if not portable_only and (not installer.is_file() or installer.stat().st_mtime + 2 < app.stat().st_mtime):
         raise SystemExit("请先生成相同版本的安装包")
     if dest.exists():
         raise SystemExit("交付目录已存在，请指定新路径，避免覆盖或混入其他文件")
@@ -58,16 +58,22 @@ def package(dest):
     with ZipFile(archive) as z:
         if set(z.namelist()) != set(sources) or z.testzip() is not None:
             raise SystemExit("便携版压缩包校验失败")
-    shutil.copyfile(installer, dest / setup)
-    if digest(installer) != digest(dest / setup):
-        raise SystemExit("安装包校验失败")
-    outputs = [dest / setup, archive, *(portable / name for name in sources)]
+    outputs = [archive, *(portable / name for name in sources)]
+    if not portable_only:
+        shutil.copyfile(installer, dest / setup)
+        if digest(installer) != digest(dest / setup):
+            raise SystemExit("安装包校验失败")
+        outputs.insert(0, dest / setup)
     (dest / "SHA256.txt").write_text("".join(
         f"{digest(p)}  {p.relative_to(dest).as_posix()}\n" for p in outputs), "utf8")
-    print(f"v{version} 安装包及便携版校验完成")
+    label = "便携版" if portable_only else "安装包及便携版"
+    print(f"v{version} {label}校验完成")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("用法：python 工具/package_local.py 新交付目录")
-    package(Path(sys.argv[1]).resolve())
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dest", type=Path, help="新交付目录")
+    parser.add_argument("--portable-only", action="store_true", help="只生成和校验便携版")
+    args = parser.parse_args()
+    package(args.dest.resolve(), portable_only=args.portable_only)

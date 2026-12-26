@@ -15,7 +15,7 @@ from ortools.sat.python import cp_model
 from ..config import NUM_DAYS, SELF_STUDY, resolve_profiles
 from ..data.load import Problem
 from ..score import absolute_score
-from .model import ModelBundle, PE_SUBJECT, apply_objective
+from .model import CORE_PER_DAY_LIMIT, ModelBundle, PE_SUBJECT, apply_objective, class_ranks
 
 # (班级ID, 天, 节) -> 学科
 Grid = Dict[Tuple[str, int, int], str]
@@ -87,19 +87,18 @@ def _calc_metrics(sol: Dict[Any, int], bundle: ModelBundle,
     ss_total = ss_pm = 0
     # 3. 下午主科比例（越低越好，主科尽量在上午）
     pm_total = pm_core = 0
-    # 4. 主科分散违反（同一天同一班主科超过2节的次数）
-    core_over = 0
+    # S1 按班、学科、天分别计数，不能把多门主科加在一起扣分。
+    core_counts = {}
     # 5. 体育首末节违反
     pe_violation = 0
     pe_total = 0      # 体育课总节数（用于判断该维度是否适用）
 
-    # 按班按天统计
-    class_day_subjects: Dict[Tuple[str, int], List[str]] = {}
-
     for (cid, s, d, per), chosen in sol.items():
         if chosen != 1:
             continue
-        class_day_subjects.setdefault((cid, d), []).append(s)
+        if s in core:
+            key = cid, s, d
+            core_counts[key] = core_counts.get(key, 0) + 1
 
         if per == 1:
             first_total += 1
@@ -118,11 +117,7 @@ def _calc_metrics(sol: Dict[Any, int], bundle: ModelBundle,
             if per == 1 or per == n_per:
                 pe_violation += 1
 
-    # 主科分散违反
-    for (cid, d), subs in class_day_subjects.items():
-        core_cnt = sum(1 for s in subs if s in core)
-        if core_cnt > 2:
-            core_over += core_cnt - 2
+    core_over = sum(max(0, n - CORE_PER_DAY_LIMIT) for n in core_counts.values())
 
     # 6. 教师日均极差
     # 优先用 y 的解（求解器决定的任课）；没有 y（回退路径）才用预分配。
@@ -145,6 +140,16 @@ def _calc_metrics(sol: Dict[Any, int], bundle: ModelBundle,
         spans.append(max(vals) - min(vals))
     max_span = max(spans) if spans else 0
     avg_span = sum(spans) / len(spans) if spans else 0
+    weekly = [sum(teacher_day.get(t, {}).values()) for t in bundle.cand_pairs_of_t]
+    ranks = class_ranks(bundle.problem.classes)
+    taught = {}
+    for (cid, _), t in teacher_of.items():
+        taught.setdefault(t, set()).add(cid)
+    gaps = []
+    for classes in taught.values():
+        if len(classes) > 1:
+            indices = [ranks[cid] for cid in classes]
+            gaps.append(max(0, max(indices) - min(indices) + 1 - len(classes)))
 
     return {
         "first_core_rate": (first_core / first_total * 100) if first_total else 0,
@@ -156,38 +161,117 @@ def _calc_metrics(sol: Dict[Any, int], bundle: ModelBundle,
         "ss_total": ss_total,
         "teacher_max_span": max_span,
         "teacher_avg_span": avg_span,
+        "teacher_count": len(spans),
+        "candidate_count": len(weekly),
+        "week_span": max(weekly) - min(weekly) if weekly else 0,
+        "multi_class_count": len(gaps),
+        "class_gaps": sum(gaps),
+        "adjacent_rate": 100 * gaps.count(0) / len(gaps) if gaps else 0,
     }
 
 
-def _describe(metrics: Dict[str, float], sub: Dict[str, float]) -> str:
-    """根据**绝对子分**生成特点描述。
-
-    此前用「相对排名」生成亮点，方案指标相同时会全部输出一样的亮点；
-    改用绝对子分后，亮点反映该方案真实的长板。
-
-    ⚠️ 2026-10-10 改文案（用户反馈：指标名是内部叫法、老师看不懂）：
-       原来是「首节主科 62.5%，自习下午 88.0%，教师极差 3节，下午主科 21.0%，
-               ★ 自习后置 88、首节主科 62」 —— ★ 那两项与前面本就是同几个指标，重复了。
-       现在只保留 4 项原始指标、一律说大白话，去掉重复的 ★ 行。
-       （`sub` 参数保留是为了不动调用方；若以后要加"亮点"，请注意下面这条限制。）
-
-    ⚠️ 硬约束：**每一段只放一个数字**。前端按「，」切成标签、每段只取第一个数字，
-       一段里写两个数字会被丢掉（★ 那行原来就只显示出第一个）。
-       另外标签里不要出现阿拉伯数字（如"第 1 节"会先把 1 当成数值取走）——用"第一节"。
-    """
-    return "，".join([
-        f"第一节是主科 {metrics['first_core_rate']:.1f}%",
-        f"自习排在下午 {metrics['selfstudy_pm_rate']:.1f}%",
-        f"下午排主科 {metrics['pm_core_rate']:.1f}%",
-        f"同一教师最大日课时差 {metrics['teacher_max_span']:.0f} 节",
-    ])
+def _describe(m: Dict[str, float]) -> str:
+    """结果卡片和导出共用。每段一个数，省略不适用项。"""
+    parts = [f"首节主科 {m['first_core_rate']:.1f}%"]
+    if m["ss_total"]:
+        parts.append(f"自习在下午 {m['selfstudy_pm_rate']:.1f}%")
+    parts.append(f"下午主科 {m['pm_core_rate']:.1f}%")
+    if m["teacher_count"]:
+        parts.append(f"最大日课时差 {m['teacher_max_span']:.0f} 节")
+    if m["candidate_count"] >= 2:
+        parts.append(f"周课时差 {m['week_span']:.0f} 节")
+    if m["multi_class_count"]:
+        parts.append(f"连续带班率 {m['adjacent_rate']:.1f}%")
+    return "，".join(parts)
 
 
-def solve_plans(bundle: ModelBundle, log=None) -> Tuple[List[Plan], List[str], str]:
+def _chosen(variables, solver):
+    return {key: 1 for key, var in variables.items() if solver.Value(var)}
+
+
+def _walk_repair(bundle):
+    """优先放开走班同步、连堂受挤占和预分配超限的学科，其他任课暂不变。"""
+    p = bundle.problem
+    affected = {s for slot in p.walk_slots for s in slot.regular.values()}
+    affected.update(tc.subject for tc in p.teaching_classes)
+    rule = bundle.cfg.consecutive
+    for slot in p.walk_slots:
+        for day, start in slot.starts:
+            for subject in rule.subjects:
+                if rule.day_of(subject) == day and (not rule.allow_start_periods or any(
+                        k < start + slot.block and start < k + rule.block_len
+                        for k in rule.allow_start_periods)):
+                    affected.add(subject)
+    initial = {}
+    for key, candidates in bundle.cand_of.items():
+        hint = p.hint_assign.get(key)
+        initial[key] = hint if hint in candidates else candidates[0]
+    for t, (lo, hi) in bundle.count_bounds.items():
+        if not lo <= sum(initial[k] == t for k in bundle.cand_pairs_of_t[t]) <= hi:
+            affected.add(p.teachers[t].subject)
+    keep = [bundle.y[c, s, t] for (c, s), t in initial.items() if s not in affected]
+    if not keep or len(keep) == len(initial):
+        return None
+    local = bundle.model.clone()
+    local.Add(sum(keep) == len(keep))
+    return local
+
+
+def _reassign(bundle, incumbent, previous, search, expires, budget):
+    """把课格和走班位置固定在副本中，只重新选教师。原可行解始终保留。"""
+    flexible = sum(len(candidates) > 1 for candidates in bundle.cand_of.values())
+    if not flexible or expires - time.monotonic() < 0.4:
+        return incumbent
+    grid = _chosen(bundle.x, incumbent)
+    original = _chosen(bundle.y, incumbent)
+    model = bundle.model.clone()
+    model.clear_hints()
+    # H1 每格唯一，H30 规定走班次数，固定所有取 1 的项即可。
+    selected = [bundle.x[key] for key in grid]
+    selected.extend(v for v in bundle.g.values() if incumbent.Value(v))
+    model.Add(sum(selected) == len(selected))
+    # 在只换教师的副本内保护日负担峰值，避免得到排课目标更低却把某天塞满的替代方案。
+    baseline = _calc_metrics(grid, bundle, original)
+    for teacher in bundle.cand_pairs_of_t:
+        low = model.NewIntVar(0, bundle.cfg.schedule.periods_per_day, "")
+        for day in range(1, NUM_DAYS + 1):
+            daily = sum(bundle.zs_by_td.get((teacher, day), ()))
+            model.Add(daily >= low)
+            model.Add(daily <= low + baseline["teacher_max_span"])
+    for key in original:
+        model.AddHint(bundle.y[key], 1)
+    # 差异要求只作用于此次尝试，任课唯一或限时内无改进时仍可交付原方案。
+    changes = max(1, math.ceil(0.05 * flexible))
+    for _, prior, _, _ in previous:
+        model.Add(sum(bundle.y[key] for key in prior) <= len(prior) - changes)
+    remaining = expires - time.monotonic()
+    if remaining < 0.25:
+        return incumbent
+    trial = cp_model.CpSolver()
+    trial.parameters.num_search_workers = incumbent.parameters.num_search_workers
+    trial.parameters.random_seed = incumbent.parameters.random_seed
+    trial.parameters.max_time_in_seconds = min(2.0, 0.12 * budget, remaining)
+    status = search(trial, "reassign", model)
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return incumbent
+    if trial.ObjectiveValue() > incumbent.ObjectiveValue():
+        return incumbent
+    alternative = _chosen(bundle.y, trial)
+    if alternative == original:
+        return incumbent
+    n = len(bundle.problem.classes)
+    metrics = _calc_metrics(grid, bundle, alternative)
+    if absolute_score(metrics, bundle.cfg, n)[0] < absolute_score(baseline, bundle.cfg, n)[0]:
+        return incumbent
+    return trial
+
+
+def solve_plans(bundle: ModelBundle, log=None, *, trace=None) -> Tuple[List[Plan], List[str], str]:
     """返回 (方案列表, 求解过程 warnings, 最终状态字符串)。
 
     log: 可选回调（engine.py 传 elog），用于逐方案进度输出（问题3 引擎侧，2026-10-01）——
     否则阶段 4 是全程最长的黑盒，外壳与用户无法区分「在算」和「卡死」。
+    trace: 仅基准测试传入，正常排课不注册解回调，不保留搜索轨迹。
     """
     cfg = bundle.cfg
     warnings: List[str] = list(bundle.warnings)
@@ -215,6 +299,11 @@ def solve_plans(bundle: ModelBundle, log=None) -> Tuple[List[Plan], List[str], s
     workers = max(1, min(int(cfg.solver.workers), os.cpu_count() or 1, 8))
 
     for i, (pname, weights) in enumerate(profiles):
+        def search(candidate, phase, model=bundle.model):
+            if trace is None:
+                return candidate.Solve(model)
+            return trace.search(candidate, model, i + 1, pname, phase)
+
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             warnings.append("已到总时限，停止生成更多方案")
@@ -239,7 +328,7 @@ def solve_plans(bundle: ModelBundle, log=None) -> Tuple[List[Plan], List[str], s
         if fast and budget >= 5:
             solver.parameters.fix_variables_to_their_hinted_value = True
             solver.parameters.max_time_in_seconds = min(9.0, budget * 0.35)
-            status = solver.Solve(bundle.model)
+            status = search(solver, "fixed")
             if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
                 # 这个分配已失败，后续档位不再重复尝试。
                 fast = False
@@ -247,12 +336,26 @@ def solve_plans(bundle: ModelBundle, log=None) -> Tuple[List[Plan], List[str], s
                     log("  快速任课未匹配，转入教师与时段联合求解")
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             solver.parameters.fix_variables_to_their_hinted_value = False
-            solver.parameters.max_time_in_seconds = max(0.01, budget - (time.monotonic() - started))
             # 走班时贪心分配常会撞上同步课。先找一组实际可行的任课，再固定任课优化时段。
             recover = (cfg.solver.fast_mode and bundle.problem.walk_enabled and bool(bundle.y)
                        and not cfg.solver.assign_nogood and budget >= 5)
             solver.parameters.stop_after_first_solution = recover
-            status = solver.Solve(bundle.model)
+            # 局部尝试最多使用剩余时间的三分之一。失败或超时仍用完整模型。
+            repaired = False
+            if recover and status == cp_model.INFEASIBLE and budget >= 15:
+                local = _walk_repair(bundle)
+                if local is not None:
+                    if log:
+                        log("  尝试局部调整走班及冲突学科任课")
+                    left = budget - (time.monotonic() - started)
+                    solver.parameters.max_time_in_seconds = max(0.01, min(10.0, left / 3))
+                    status = search(solver, "repair", local)
+                    repaired = status in (cp_model.FEASIBLE, cp_model.OPTIMAL)
+                    if repaired:
+                        status = cp_model.FEASIBLE
+            if not repaired:
+                solver.parameters.max_time_in_seconds = max(0.01, budget - (time.monotonic() - started))
+                status = search(solver, "recover" if recover else "joint")
             if recover and status in (cp_model.FEASIBLE, cp_model.OPTIMAL):
                 bundle.model.clear_hints()
                 for v in bundle.y.values():
@@ -266,7 +369,7 @@ def solve_plans(bundle: ModelBundle, log=None) -> Tuple[List[Plan], List[str], s
                     refine.parameters.random_seed = 1000 + 37 * i
                     refine.parameters.max_time_in_seconds = min(7.0, left)
                     refine.parameters.fix_variables_to_their_hinted_value = True
-                    refined = refine.Solve(bundle.model)
+                    refined = search(refine, "refine")
                     if (refined in (cp_model.FEASIBLE, cp_model.OPTIMAL)
                             and refine.ObjectiveValue() < solver.ObjectiveValue()):
                         solver = refine
@@ -274,6 +377,13 @@ def solve_plans(bundle: ModelBundle, log=None) -> Tuple[List[Plan], List[str], s
         elif status == cp_model.OPTIMAL:
             status = cp_model.FEASIBLE  # 子问题的最优不等于整体最优
         solved_ok = status in (cp_model.OPTIMAL, cp_model.FEASIBLE)
+        if solved_ok and fast and budget >= 5:
+            better = _reassign(bundle, solver, raw, search, started + budget, budget)
+            if better is not solver:
+                solver = better
+                status = cp_model.FEASIBLE
+                if log:
+                    log("  保持课表时段，已采纳优化后的任课组合")
         if log:
             log(f"  方案 {i + 1}/{len(profiles)}「{pname}」"
                 f"{'完成' if solved_ok else '未求出，跳过'}（用时 {time.monotonic() - started:.1f} 秒）")
@@ -301,9 +411,11 @@ def solve_plans(bundle: ModelBundle, log=None) -> Tuple[List[Plan], List[str], s
             continue
 
         # 只保留选中项，多个方案无需各自保存数万条零值。
-        sol = {key: 1 for key, v in bundle.x.items() if solver.Value(v)}
-        sol_y = {key: 1 for key, v in bundle.y.items() if solver.Value(v)}
-        sol_g = {key: 1 for key, v in bundle.g.items() if solver.Value(v)}
+        if trace is not None:
+            trace.accept(solver, bundle, weights)
+        sol = _chosen(bundle.x, solver)
+        sol_y = _chosen(bundle.y, solver)
+        sol_g = _chosen(bundle.g, solver)
         raw.append((sol, sol_y, pname, sol_g))
 
         # no-good：下一套方案至少要与本套相差 k 格
@@ -316,7 +428,7 @@ def solve_plans(bundle: ModelBundle, log=None) -> Tuple[List[Plan], List[str], s
             k_y = max(1, round(0.03 * len(sol_y)))
             yones = [bundle.y[key] for key, v in sol_y.items() if v == 1]
             if yones:
-                bundle.model.Add(sum(yones) <= len(yones) - min(k_y, len(yones) - 1))
+                bundle.model.Add(sum(yones) <= len(yones) - k_y)
 
         if len(raw) >= target:
             break
@@ -333,11 +445,13 @@ def solve_plans(bundle: ModelBundle, log=None) -> Tuple[List[Plan], List[str], s
     for sol, sol_y, pname, sol_g in raw:
         m = _calc_metrics(sol, bundle, sol_y)
         score, sub = absolute_score(m, cfg, n_classes)
+        if trace is not None:
+            trace.score(pname, score, m, sub)
         plans.append(Plan(
             index=0,
             name=pname,          # 名字绑定权重档位，保证「名副其实」
             score=score,
-            note=_describe(m, sub),
+            note=_describe(m),
             grid=_extract_grid(sol),
             profile=pname,
             assign=_extract_assign(sol_y),
@@ -348,10 +462,15 @@ def solve_plans(bundle: ModelBundle, log=None) -> Tuple[List[Plan], List[str], s
     plans.sort(key=lambda p: -p.score)
     for i, p in enumerate(plans):
         p.index = i + 1
+        if i and p.assign:
+            ref = plans[0].assign
+            keys = ref.keys() | p.assign.keys()
+            changed = sum(ref.get(k) != p.assign.get(k) for k in keys)
+            p.note += f"，与首套任课差异 {changed / len(keys):.1%}"
 
-    if len(plans) < cfg.solver.min_plans:
+    if len(plans) < target:
         warnings.append(
-            f"约束较严或时限较紧，仅生成 {len(plans)} 套方案（期望 {cfg.solver.min_plans} 套以上）"
+            f"目标 {target} 套，实际生成 {len(plans)} 套。请检查约束或增加单套用时。"
         )
 
     return plans, warnings, last_status

@@ -34,6 +34,15 @@ PE_SUBJECT = "体育"
 CORE_PER_DAY_LIMIT = 2  # S1：主科每天最多节数
 
 
+def class_ranks(classes):
+    """优化目标和结果评分使用相同的班号，非数字结尾时沿用输入顺序。"""
+    ranks = {}
+    for i, ci in enumerate(classes):
+        match = re.search(r"(\d+)\s*$", str(ci.id))
+        ranks[ci.id] = int(match.group(1)) if match else i
+    return ranks
+
+
 @dataclass
 class SoftGroup:
     """一组软约束惩罚项。
@@ -63,6 +72,7 @@ class ModelBundle:
     cand_pairs_of_t: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict)  # 教师->候选课程
     zs_by_td: Dict[Tuple[str, int], List[Any]] = field(default_factory=dict)    # (教师,天)->z
     week_total_of_t: Dict[str, Any] = field(default_factory=dict)      # 教师周课时 IntVar
+    count_bounds: Dict[str, Tuple[int, int]] = field(default_factory=dict)
     # ---- 走班（2026-10-09）----
     # g[(独立时间ID, 天, 起始节)] = 该独立时间从这一节开始连排若干节
     g: Dict[Tuple[str, int, int], Any] = field(default_factory=dict)
@@ -372,6 +382,7 @@ def build_model(p: Problem) -> ModelBundle:
     # ---------- H26 教师带班数上下界（对称性破除 + 减少闲置）----------
     # 13 位语文教师对 25 个班完全对称，求解器会在等价解上白耗；
     # 限制带班数可剪掉"1 人带 6 班、6 人闲置"的整个对称子空间。
+    count_bounds = {}
     if getattr(cfg.solver, "balance_class_count", True) and cand_of:
         count_by_subject: Dict[str, int] = {}
         pool_by_subject: Dict[str, set] = {}
@@ -403,6 +414,7 @@ def build_model(p: Problem) -> ModelBundle:
             locked_n = sum(1 for pair in pairs if pair in locked_keys)
             hi = max(hi, locked_n)
             upper = max(lo, min(hi, len(pairs)))
+            count_bounds[t] = (lo, upper)
             n_t = model.NewIntVar(lo, upper, f"n_{t}")
             model.Add(n_t == sum(y[(cid, ss, t)] for (cid, ss) in pairs))
 
@@ -803,10 +815,7 @@ def build_model(p: Problem) -> ModelBundle:
     # 只带 1 个班（或 0 个）的老师不建变量（谈不上相邻）。
     # y 不存在时（回退到预分配）整块跳过。
     if cand_of:
-        rank_of: Dict[str, int] = {}
-        for i, ci in enumerate(p.classes):
-            m = re.search(r"(\d+)\s*$", str(ci.id))
-            rank_of[ci.id] = int(m.group(1)) if m else i
+        rank_of = class_ranks(p.classes)
         n_rank = max(1, (max(rank_of.values()) + 1) if rank_of else 1)
 
         by_t_class: Dict[str, Dict[str, List[Tuple[str, str]]]] = {}
@@ -842,6 +851,7 @@ def build_model(p: Problem) -> ModelBundle:
             model.AddHint(y[(cid, s, cands[0])], 1)
 
     bundle = ModelBundle(
+        count_bounds=count_bounds,
         model=model,
         x=x,
         soft_terms=soft_terms,

@@ -1,8 +1,8 @@
 [package]
 name = "paike-assistant"
-version = "0.1.17"
+version = "0.1.18"
 edition = "2021"
-description = "排课助手 v0.1.17"
+description = "排课助手 v0.1.18"
 
 [[bin]]
 name = "paike-assistant"

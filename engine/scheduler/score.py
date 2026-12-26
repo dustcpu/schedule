@@ -12,14 +12,16 @@ from typing import Dict
 
 from .config import NUM_DAYS
 
-# 各维度权重（合计 1.00）
+# 原六项保留相对权重，占 85%。不适用的项由 total_score 统一剔除。
 WEIGHTS: Dict[str, float] = {
-    "首节主科": 0.20,
-    "教师均衡": 0.20,
-    "主科分散": 0.15,
-    "自习后置": 0.15,
-    "主科在上午": 0.15,
-    "体育首末": 0.15,
+    "首节主科": 0.85 * 0.20,
+    "教师均衡": 0.85 * 0.20,
+    "主科分散": 0.85 * 0.15,
+    "自习后置": 0.85 * 0.15,
+    "主科在上午": 0.85 * 0.15,
+    "体育首末": 0.85 * 0.15,
+    "连续带班": 0.10,
+    "周课时均衡": 0.05,
 }
 
 
@@ -63,6 +65,12 @@ def sub_scores(m: Dict[str, float], cfg, n_classes: int) -> Dict[str, float]:
 
     s["教师均衡"] = (0.6 * span_score(m.get("teacher_avg_span", 1.0))
                     + 0.4 * span_score(m.get("teacher_max_span", 1.0)))
+    if not m.get("teacher_count", 1):
+        s["教师均衡"] = None
+    s["连续带班"] = m.get("adjacent_rate") if m.get("multi_class_count") else None
+    # 与 S18 共用常规任课候选范围，包括未分配到课的候选教师。
+    s["周课时均衡"] = (_clamp(100 * (1 - m["week_span"] / (NUM_DAYS * n_per)))
+                      if m.get("candidate_count", 0) >= 2 else None)
     return s
 
 

@@ -16,8 +16,10 @@ from make_sample_input import build
 from scheduler.data.load import DataError, load_problem, load_excel_problem
 from scheduler.data.validate import validate as check
 from scheduler.solver.model import build_model
-from scheduler.solver.solve import solve_plans
+from scheduler.solver.solve import Plan, solve_plans, _calc_metrics
+from scheduler.score import absolute_score, WEIGHTS
 from scheduler.export import write_xlsx
+from solver_metrics import SearchTrace, describe, difference, report, summarize
 from validate_input import validate
 from verify_hard import check_plan, check_walk_sheets, load_result_grids
 
@@ -215,8 +217,22 @@ class Regression(unittest.TestCase):
             if c.subject == "语文":
                 p.hint_assign[c.class_id, c.subject] = "T01"
         log = []
-        plans, _, _ = solve_plans(build_model(p), log=log.append)
+        trace = SearchTrace()
+        plans, _, _ = solve_plans(build_model(p), log=log.append, trace=trace)
         self.assertTrue(any("转入" in line for line in log))
+        stats = trace.summary()
+        first, last = stats["attempts"]
+        self.assertEqual((first["phase"], last["phase"]), ("fixed", "joint"))
+        self.assertFalse(first["accepted"])
+        self.assertTrue(last["accepted"])
+        self.assertNotIn("absolute_gap", first)
+        self.assertGreaterEqual(last["absolute_gap"], 0)
+        self.assertIn("teacher_adjacent", last["terms"])
+        self.assertEqual(sum(t["weighted"] for t in last["terms"].values()), last["objective"])
+        self.assertEqual(last["score"], plans[0].score)
+        self.assertIn("主科分散", last["sub_scores"])
+        self.assertEqual(stats["callbacks"], len(last["events"]))
+        self.assertEqual(stats["first_s"], last["events"][0]["at_s"])
         self.assertEqual(len(plans), 1)
         self.assertFalse(check_plan(p, plans[0]))
         p.classes[0].name = "=1+1"
@@ -299,6 +315,83 @@ class Regression(unittest.TestCase):
         for bad in ("周二6、周三6", "周二6、周三6、周四8、周五7", "周二6、周三6、周四2、周五9"):
             ws["E2"] = bad
             self.parity(False, limits, text)
+
+    def test_score_per_subject_and_workload(self):
+        p = self.parity(True)
+        bundle = build_model(p)
+        one = {("C01", s, 1, i): 1 for i, s in enumerate(["数学", "语文", "英语", "英语"], 1)}
+        teachers = {("C01", "英语", "T03"): 1, ("C02", "英语", "T03"): 1}
+        metrics = _calc_metrics(one, bundle, teachers)
+        self.assertEqual(metrics["core_over"], 0)
+        self.assertEqual(metrics["adjacent_rate"], 100)
+        self.assertEqual(metrics["week_span"], 2)
+        self.assertAlmostEqual(sum(WEIGHTS.values()), 1)
+        high, subs = absolute_score(metrics, p.config, 4)
+        self.assertEqual(subs["主科分散"], 100)
+        teachers.pop(("C02", "英语", "T03"))
+        single = _calc_metrics(one, bundle, teachers)
+        self.assertIsNone(absolute_score(single, p.config, 4)[1]["连续带班"])
+        teachers["C04", "英语", "T03"] = 1
+        far = _calc_metrics(one, bundle, teachers)
+        self.assertEqual(far["adjacent_rate"], 0)
+        self.assertLess(absolute_score(far, p.config, 4)[0], high)
+        one["C01", "英语", 1, 5] = 1
+        self.assertEqual(_calc_metrics(one, bundle, teachers)["core_over"], 1)
+
+    def test_reassign_fallback_and_count(self):
+        # 仅在二次优化的副本内制造无解，三套原课表都应保留。
+        class RejectTrial(SearchTrace):
+            def search(self, solver, model, index, profile, phase):
+                if phase == "reassign":
+                    model.Add(False)
+                return super().search(solver, model, index, profile, phase)
+        p = self.parity(True, {"solver": {"workers": 2, "max_time_seconds": 10}})
+        trace = RejectTrial()
+        plans, warnings, _ = solve_plans(build_model(p), trace=trace)
+        self.assertEqual(len(plans), 3, warnings)
+        trials = [a for a in trace.attempts if a["phase"] == "reassign"]
+        self.assertTrue(trials)
+        self.assertTrue(all(a["status"] == "INFEASIBLE" and not a["accepted"] for a in trials))
+        self.assertTrue(all(not check_plan(p, plan) for plan in plans))
+        self.assertIn("与首套任课差异", plans[-1].note)
+        self.assertNotIn("与首套任课差异", plans[0].note)
+
+    def test_benchmark_quality(self):
+        a = Plan(1, "A", 90, "", grid={1: "语", 2: "数"}, assign={"语": "T1"})
+        b = Plan(2, "B", 70, "", grid={1: "数", 2: "语"}, assign={"语": "T1"})
+        good = describe([a, b], 2, [[], []])
+        self.assertEqual((good["best"], good["mean"], good["worst"]), (90, 80, 70))
+        self.assertEqual(good["pairs"][0]["grid_pct"], 100)
+        self.assertEqual(good["pairs"][0]["assign_pct"], 0)
+        self.assertIsNone(difference({}, {}))
+        self.assertEqual(difference({1: "a"}, {1: "a", 2: "b"}), 50)
+        bad = describe([a, b], 2, [["冲突"], []])
+        self.assertFalse(bad["complete"])
+        self.assertEqual((bad["mean"], bad["valid"], bad["pairs"]), (70, 1, []))
+        self.assertIsNone(describe([], 2, [])["mean"])
+        with self.assertRaises(ValueError):
+            describe([a], 1, [])
+
+    def test_benchmark_pairing(self):
+        # 超时、缺套、导出失败不能获得耗时优势，也不能从成功率分母消失。
+        p = Plan(1, "A", 80, "")
+        def row(i, mode, elapsed, n=1, exported=True):
+            return dict(describe([p]*n, 1, [[]]*n), mode=mode, repeat=i, case="small",
+                        config=dict(num_plans=1, max_time_seconds=10, workers=1),
+                        first_s=0.1 if n else None, callbacks=n, solve_s=elapsed,
+                        total_s=elapsed+1, workbook_ok=exported)
+
+        rows = [row(1, "fast", 1, 0, None), row(1, "joint", 9),
+                row(2, "joint", 1, 1, False), row(2, "fast", 1)]
+        self.assertIsNone(summarize(rows)["fast"]["solve_s"])
+        self.assertIn("未导出", report(rows))
+        rows.extend([row(3, "fast", 4), row(3, "joint", 6)])
+        stats = summarize(rows)
+        self.assertEqual((stats["fast"]["solve_s"], stats["joint"]["solve_s"]), (4, 6))
+        self.assertEqual(stats["fast"]["paired"], 1)
+        self.assertEqual(stats["fast"]["passed"], 2)
+        self.assertEqual(stats["joint"]["passed"], 2)
+        self.assertIn("2 / 3", report(rows))
 
     def test_sidecar_stdin(self):
         exe = ENGINE / "dist" / "engine.exe"

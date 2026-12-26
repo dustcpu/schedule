@@ -107,12 +107,13 @@ def write_xlsx(path: str, plans: List[Plan], problem: Problem) -> None:
         for j, v in enumerate(vals, start=1):
             c = ws.cell(row=i, column=j, value=v)
             c.alignment = Alignment(horizontal="center" if j != 4 else "left",
-                                    vertical="center")
+                                    vertical="center", wrap_text=j == 4)
             c.border = border
+        ws.row_dimensions[i].height = 46
     ws.column_dimensions["A"].width = 8
     ws.column_dimensions["B"].width = 18
     ws.column_dimensions["C"].width = 8
-    ws.column_dimensions["D"].width = 60
+    ws.column_dimensions["D"].width = 88
 
     # 每个方案一个 sheet：横向总表（行 = 天 × 节，列 = 每个行政班）
     # 2026-10-09 改版：原先是"每班一块、纵向堆在同一个 sheet 里"（25 块 × 13 行），
@@ -423,7 +424,7 @@ def write_pdf(path: str, task_id: str, plans: List[Plan], problem: Problem,
 
     data = [["编号", "方案名", "评分", "特点"]]
     for p in plans:
-        data.append([str(p.index), p.name, f"{p.score:.1f}", p.note])
+        data.append([str(p.index), p.name, f"{p.score:.1f}", Paragraph(_esc(p.note), body)])
     t = Table(data, colWidths=[16 * mm, 32 * mm, 16 * mm, 205 * mm])
     t.setStyle(TableStyle([
         ("FONTNAME", (0, 0), (-1, -1), font),

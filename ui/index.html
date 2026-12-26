@@ -900,7 +900,8 @@
         const planCard = document.createElement('div');
         planCard.className = 'result-card';
         let html = '<div class="result-card-title">排课方案</div>';
-        html += '<div class="result-card-sub">共生成 ' + r.plans.length + ' 套方案 · 评分满分 100，越高越均衡 · 点卡片展开各项明细</div>';
+        html += '<div class="result-card-sub">共生成 ' + r.plans.length + ' 套方案 · 按综合评分排序，满分 100 · 点卡片查看明细</div>';
+        html += '<div class="result-card-sub">连续带班率统计带多个班且班号连续的教师占比。任课差异对比首套中各班各科的教师，课时差按常规课统计。</div>';
         html += '<div class="plan-list">';
         r.plans.forEach(p => {
           // 把 note 拆分成指标标签
